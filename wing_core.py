@@ -43,7 +43,9 @@ AIRFOIL_KINDS = ["NACA 4-digit", "NACA 5-digit", "Joukowski", "Karman-Trefftz", 
 PATH_REFS = ["Leading edge (0%)", "Quarter chord (25%)", "Mid chord (50%)",
              "Trailing edge (100%)", "Custom %"]
 PATH_TYPES = ["Spline through all stations", "Straight (midplane -> endplate)"]
-SIDES = ["-Y (left)", "+Y (right)"]
+SIDES = ["-Y side", "+Y side"]
+PLACE_MODES = ["Offsets (wing coordinates + offset)", "Relative to car front"]
+CAR_X_DIRS = ["+X points rearward", "+X points forward"]
 EP_SHAPES = ["Rectangle", "Raked", "Custom"]
 EP_SECTIONS = ["Constant thickness", "Aerofoil (rounded LE)"]
 EP_PLAN_PRESETS = {   # toe, pivot%, rear offset, rear start%, front offset, front end%, cant
@@ -134,7 +136,7 @@ class Endplate:
 class Settings:
     wing_name: str = "FrontWing_v1"
     n_pts: int = 80                     # points per surface (upper/lower)
-    side: str = "-Y (left)"
+    side: str = "-Y side"
     path_ref: str = "Quarter chord (25%)"
     path_custom_pct: float = 25.0
     path_type: str = "Spline through all stations"
@@ -148,6 +150,14 @@ class Settings:
     off_x: float = 0.0
     off_y: float = 0.0
     off_z: float = 0.0
+    # placement relative to the car front (car CAD origin can be anywhere, e.g. at the rear)
+    place_mode: str = "Offsets (wing coordinates + offset)"
+    car_front_x: float = 0.0            # car CAD coordinates of the front reference point (nose tip,
+    car_front_y: float = 0.0            # on the centreline)
+    car_front_z: float = 0.0
+    car_front_height: float = 0.0       # height of that point above the ground (to find ground Z)
+    car_x_dir: str = "+X points rearward"
+    wing_gap_front: float = 0.0         # wing front-most point this far behind the car front (mm)
     export_dir: str = ""
 
 
@@ -970,6 +980,50 @@ class WingModel:
                 lines.append(f"Tip extension profile at |Y| = {ye:.1f} mm -> trim wing with endplate inner face")
         return lines
 
+    # ---------------- placement in car coordinates ----------------
+    def wing_front_x(self):
+        """Front-most X (internal coords) of the whole wing assembly."""
+        xs = [float(self.section_loop(ei, st.sections[ei])[0].min())
+              for st in self.stations for ei in range(self.n_elem())]
+        if self.endplate.enabled:
+            xs.append(float(self.endplate_vertices()[:, 0].min()))
+        return min(xs)
+
+    def relative_to_front(self) -> bool:
+        return str(self.settings.place_mode).startswith("Relative")
+
+    def to_car(self, P):
+        """Internal (x, y_unsigned, z) -> car CAD (X, Y, Z) in mm."""
+        P = np.atleast_2d(np.asarray(P, float))
+        s = self.settings
+        sign = self.side_sign()
+        if self.relative_to_front():
+            d = 1.0 if str(s.car_x_dir).startswith("+X points rear") else -1.0
+            X = s.car_front_x + d * (P[:, 0] - self.wing_front_x() + s.wing_gap_front)
+            Y = s.car_front_y + sign * P[:, 1]
+            Z = (s.car_front_z - s.car_front_height) + P[:, 2]
+        else:
+            X = P[:, 0] + s.off_x
+            Y = sign * P[:, 1] + s.off_y
+            Z = P[:, 2] + s.off_z
+        return np.column_stack([X, Y, Z])
+
+    def placement_summary(self):
+        """Bounding box of the wing in car CAD coordinates (mm)."""
+        pts = []
+        for st in self.stations:
+            for ei in range(self.n_elem()):
+                X, Z = self.section_loop(ei, st.sections[ei])
+                pts.append(np.column_stack([X, np.full_like(X, st.y), Z]))
+        if self.endplate.enabled:
+            ol = self.endplate_outline()
+            yi, yo = self.endplate_faces_at(ol[:, 0], ol[:, 1])
+            pts.append(np.column_stack([ol[:, 0], yo, ol[:, 1]]))
+        C = self.to_car(np.vstack(pts))
+        lo, hi = C.min(0), C.max(0)
+        sw = self.to_car([[self.wing_front_x(), 0.0, 0.0]])[0]
+        return {"lo": lo, "hi": hi, "front_x": sw[0], "ground_z": sw[2], "centre_y": sw[1]}
+
     # ---------------- serialisation ----------------
     def to_dict(self):
         return {
@@ -995,6 +1049,7 @@ class WingModel:
             raise ValueError("Project file must contain exactly one midplane and one endplate plane")
         if any(len(s.sections) != len(elements) for s in stations):
             raise ValueError("Every plane must have one section per element")
+        settings.side = SIDES[0] if str(settings.side).startswith("-") else SIDES[1]
         self.settings, self.elements, self.stations = settings, elements, stations
         self.endplate = _dc_from_dict(Endplate, d.get("endplate"))
         self._cache.clear()
@@ -1026,11 +1081,9 @@ class WingModel:
                 pts3 = np.vstack([pts3, pts3[:1]])
             path = os.path.join(root, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
+            C = self.to_car(pts3) * scale + 0.0          # + 0.0 avoids "-0.0000"
             with open(path, "w", encoding="utf-8", newline="\r\n") as f:
-                for x, y, z in pts3:
-                    X = (x + s.off_x) * scale
-                    Y = (sign * y + s.off_y) * scale + 0.0   # avoid "-0.0000"
-                    Z = (z + s.off_z) * scale
+                for X, Y, Z in C:
                     f.write(f"{X:.{dec}f}{delim}{Y:.{dec}f}{delim}{Z:.{dec}f}\n")
             written.append(path)
 
@@ -1125,12 +1178,20 @@ class WingModel:
 
 def solidworks_guide(model: WingModel | None = None) -> str:
     units = model.settings.units if model else "mm"
-    side = model.settings.side if model else "-Y (left)"
+    side = model.settings.side if model else "-Y side"
+    placement = ""
+    if model is not None and model.relative_to_front():
+        s = model.settings
+        placement = (f"Placed relative to the car front: front point ({s.car_front_x:g}, {s.car_front_y:g}, "
+                     f"{s.car_front_z:g}) mm, {s.car_x_dir}, wing front {s.wing_gap_front:g} mm behind it,\n"
+                     f"ground at Z = {s.car_front_z - s.car_front_height:g} mm. The curves import straight onto "
+                     f"the car - no moving needed.\n")
     return f"""FRONT WING DESIGNER - SOLIDWORKS IMPORT GUIDE
 =============================================
 
 Coordinates: X rearward, Y lateral (car centreline Y = 0), Z up (ground Z = 0).
 Exported units: {units}.  Side exported: {side}.
+{placement}
 Every .txt file holds one curve: X Y Z per line, ready for
 Insert > Curve > Curve Through XYZ Points.
 

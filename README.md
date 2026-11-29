@@ -59,7 +59,19 @@ startup check off in the same menu. (Auto-update is included from v1.2 onwards. 
 | Arrow keys | rotate 15° (Shift 90°) |
 
 ## Coordinates
-X points rearward, Y is lateral (car centreline at Y = 0), and Z points up (ground at Z = 0). Units are mm, and you can export in mm or m with an optional offset into car coordinates.
+Inside the app, X points rearward, Y is lateral (car centreline at Y = 0), and Z points up (ground at Z = 0). Units are mm.
+
+### Placing the wing on your car (Export tab)
+- **Relative to car front:** use this when your car CAD's origin is somewhere else, e.g. at the rear axle. Enter:
+  - the car front point (nose tip on the centreline) as X, Y, Z from the car's origin,
+  - that point's height above the ground,
+  - whether the car's **+X points forward or rearward**,
+  - how far the wing's front-most point sits behind the nose (negative = ahead of it).
+
+  The export is then already in the car's coordinates, so the curves land in the right place when imported. A live preview shows the X/Y/Z range the wing will occupy.
+- **Offsets:** a plain X/Y/Z shift of the wing coordinates.
+
+Exports can be in mm or m.
 **Element angle:** a positive angle raises the trailing edge, which gives more downforce on an inverted profile.
 
 ## Export folder

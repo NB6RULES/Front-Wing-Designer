@@ -37,7 +37,7 @@ for _k in list(matplotlib.rcParams.keys()):
 
 from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_NACA, COMMON_NACA5,
                        AIRFOIL_KINDS, airfoil_label, PATH_REFS,
-                       PATH_TYPES, SIDES, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
+                       PATH_TYPES, SIDES, PLACE_MODES, CAR_X_DIRS, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
                        min_dist, loops_intersect, solidworks_guide, natural_cubic)
 import updater
 
@@ -575,13 +575,45 @@ class App(tk.Tk):
         self._row(f, 5, "Close blunt TE (repeat 1st point)", self.v_closete, kind="check",
                   )
 
-        f = self._lf(p, "Place in car coordinates (added on export)", 1)
+        f = self._lf(p, "Place in car coordinates", 1)
+        self.v_place = tk.StringVar()
+        self._row(f, 0, "Placement", self.v_place, 30, "combo", PLACE_MODES, cmd=self._on_place_mode)
+        self.fr_off = ttk.Frame(f)
+        self.fr_off.grid(row=1, column=0, columnspan=3, sticky="we")
+        self.fr_off.columnconfigure(1, weight=1)
         self.v_ox = tk.StringVar()
         self.v_oy = tk.StringVar()
         self.v_oz = tk.StringVar()
-        self._row(f, 0, "X offset", self.v_ox, 9, tip="mm")
-        self._row(f, 1, "Y offset", self.v_oy, 9, tip="mm")
-        self._row(f, 2, "Z offset", self.v_oz, 9, tip="mm")
+        self._row(self.fr_off, 0, "X offset", self.v_ox, 9, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_off, 1, "Y offset", self.v_oy, 9, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_off, 2, "Z offset", self.v_oz, 9, cmd=self.update_placement, tip="mm")
+        self.fr_car = ttk.Frame(f)
+        self.fr_car.grid(row=2, column=0, columnspan=3, sticky="we")
+        self.fr_car.columnconfigure(1, weight=1)
+        self.v_cfx = tk.StringVar()
+        self.v_cfy = tk.StringVar()
+        self.v_cfz = tk.StringVar()
+        self.v_cfh = tk.StringVar()
+        self.v_cxdir = tk.StringVar()
+        self.v_wgap = tk.StringVar()
+        ttk.Label(self.fr_car, text="Car front point = nose tip on the centreline, in the car CAD's\n"
+                                    "coordinates (measured from the car's origin).",
+                  style="Small.TLabel", foreground="#555").grid(row=0, column=0, columnspan=3, sticky="w", padx=6)
+        self._row(self.fr_car, 1, "Car front point X", self.v_cfx, 10, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_car, 2, "Car front point Y", self.v_cfy, 10, cmd=self.update_placement,
+                  tip="mm (centreline)")
+        self._row(self.fr_car, 3, "Car front point Z", self.v_cfz, 10, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_car, 4, "That point's height above ground", self.v_cfh, 10, cmd=self.update_placement,
+                  tip="mm")
+        self._row(self.fr_car, 5, "Car axis direction", self.v_cxdir, 20, "combo", CAR_X_DIRS,
+                  cmd=self.update_placement)
+        self._row(self.fr_car, 6, "Wing front behind car front", self.v_wgap, 10, cmd=self.update_placement,
+                  tip="mm (- = ahead)")
+        ttk.Button(f, text="Update placement preview", command=self.update_placement).grid(
+            row=3, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        self.v_place_info = tk.StringVar()
+        ttk.Label(f, textvariable=self.v_place_info, font=("Consolas", 8), justify="left").grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=6, pady=3)
 
         f = self._lf(p, "Include", 2)
         self.ex_vars = {}
@@ -863,6 +895,15 @@ class App(tk.Tk):
         self.v_ox.set(fmt(s.off_x, 2))
         self.v_oy.set(fmt(s.off_y, 2))
         self.v_oz.set(fmt(s.off_z, 2))
+        self.v_place.set(s.place_mode)
+        self.v_cfx.set(fmt(s.car_front_x, 2))
+        self.v_cfy.set(fmt(s.car_front_y, 2))
+        self.v_cfz.set(fmt(s.car_front_z, 2))
+        self.v_cfh.set(fmt(s.car_front_height, 2))
+        self.v_cxdir.set(s.car_x_dir)
+        self.v_wgap.set(fmt(s.wing_gap_front, 2))
+        self._show_place_frames()
+        self._place_text()
         self.update_report()
 
     def update_report(self):
@@ -1899,6 +1940,51 @@ class App(tk.Tk):
         s.off_x = fnum(self.v_ox, "X offset")
         s.off_y = fnum(self.v_oy, "Y offset")
         s.off_z = fnum(self.v_oz, "Z offset")
+        s.place_mode = self.v_place.get() or s.place_mode
+        s.car_front_x = fnum(self.v_cfx, "Car front X")
+        s.car_front_y = fnum(self.v_cfy, "Car front Y")
+        s.car_front_z = fnum(self.v_cfz, "Car front Z")
+        s.car_front_height = fnum(self.v_cfh, "Front point height above ground")
+        s.car_x_dir = self.v_cxdir.get() or s.car_x_dir
+        s.wing_gap_front = fnum(self.v_wgap, "Wing front behind car front")
+
+    def _show_place_frames(self):
+        rel = str(self.v_place.get()).startswith("Relative")
+        if rel:
+            self.fr_off.grid_remove()
+            self.fr_car.grid()
+        else:
+            self.fr_car.grid_remove()
+            self.fr_off.grid()
+
+    def _on_place_mode(self):
+        self._show_place_frames()
+        self.update_placement()
+
+    def _place_text(self):
+        try:
+            p = self.model.placement_summary()
+            lo, hi = p["lo"], p["hi"]
+            u = self.model.settings.units
+            k = 0.001 if u == "m" else 1.0
+            self.v_place_info.set(
+                f"Exported wing in car coordinates [{u}]:\n"
+                f"  X {lo[0]*k:10.4g} .. {hi[0]*k:10.4g}\n"
+                f"  Y {lo[1]*k:10.4g} .. {hi[1]*k:10.4g}\n"
+                f"  Z {lo[2]*k:10.4g} .. {hi[2]*k:10.4g}\n"
+                f"  wing front at X = {p['front_x']*k:.4g}, ground Z = {p['ground_z']*k:.4g}, "
+                f"centreline Y = {p['centre_y']*k:.4g}")
+        except Exception as ex:  # noqa
+            self.v_place_info.set(f"(placement error: {ex})")
+
+    def update_placement(self):
+        try:
+            self._read_export_settings()
+        except Exception as ex:  # noqa
+            messagebox.showerror(APP, str(ex))
+            return
+        self._place_text()
+        self.set_status("Placement updated")
 
     def do_export(self):
         try:
