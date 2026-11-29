@@ -16,6 +16,12 @@ everything you need to sweep or loft the wing.
 > Windows: click the green button and run the `.exe`; nothing needs installing. SmartScreen may warn because the EXE is
 > unsigned (*More info > Run anyway*). A new EXE is built automatically by GitHub Actions on every push to `main`.
 
+### Automatic updates
+When it starts, the app checks GitHub for a newer release. If there is one, it shows the release notes with
+**Update now / Skip this version / Later**. *Update now* downloads the new EXE, swaps it in place of the old file and
+restarts; it offers to save your project first. You can also use **Help > Check for updates** at any time, or switch the
+startup check off in the same menu. (Auto-update is included from v1.2 onwards. If you have v1.1, download once more with the button above.)
+
 ![Side profile editor](docs/side_profile.png)
 ![3D view](docs/view_3d.png)
 
@@ -29,7 +35,7 @@ everything you need to sweep or loft the wing.
 - **Sweep path:** through the LE, 25%, 50%, TE or any chord %, as a spline or a straight line, with LE and TE guide curves for SolidWorks sweeps and lofts
 - **SolidWorks-style 3D view:** rotate, pan, zoom to the cursor, tilt, a **Space-bar view selector** (standard views, Isometric/Trimetric/Dimetric, saved views) and zoom to fit. There is also a plan view.
 - **Export:** profiles, endplate, footplate, paths and guides as `.txt`, plus a project `.json`, a section table `.csv` and a SolidWorks import guide
-- **General:** undo/redo, and save/open projects
+- **General:** undo/redo, save/open projects, and **automatic updates** from GitHub releases
 
 ## Controls
 | Side profile (X-Z) | |

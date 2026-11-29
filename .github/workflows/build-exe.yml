@@ -55,6 +55,9 @@ jobs:
           make_latest: true
           files: dist/FrontWingDesigner.exe
           body: |
-            Windows build of commit ${{ github.sha }}.
+            ${{ github.event.head_commit.message }}
+
+            ---
             Download **FrontWingDesigner.exe** below and run it - no install needed.
-            (Windows SmartScreen may warn because the EXE is unsigned: More info > Run anyway.)
+            Already have v1.2 or newer? The app offers this update itself (Help > Check for updates).
+            Windows SmartScreen may warn because the EXE is unsigned: More info > Run anyway.

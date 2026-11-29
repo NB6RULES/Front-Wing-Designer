@@ -14,8 +14,10 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import traceback
+import webbrowser
 
 import numpy as np
 import tkinter as tk
@@ -37,6 +39,7 @@ from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_
                        AIRFOIL_KINDS, airfoil_label, PATH_REFS,
                        PATH_TYPES, SIDES, EP_SHAPES, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
                        min_dist, loops_intersect, solidworks_guide, natural_cubic)
+import updater
 
 APP = "Front Wing Designer"
 COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2"]
@@ -131,9 +134,16 @@ class App(tk.Tk):
         self.bind_all("<Control-o>", lambda e: self.open_project())
         self.bind_all("<Control-e>", lambda e: self.do_export())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # ---- updates
+        self._upd_busy = False
+        updater.cleanup_old()
+        if self._upd_cfg.get("auto_check", True):
+            self.after(2500, lambda: self.check_updates(silent=True))
 
     # ================================================================ menu
     def _build_menu(self):
+        self._upd_cfg = updater.load_config()
+        self.v_auto_upd = tk.BooleanVar(value=bool(self._upd_cfg.get("auto_check", True)))
         mb = tk.Menu(self)
         fm = tk.Menu(mb, tearoff=0)
         fm.add_command(label="New from preset...", command=self.new_from_preset)
@@ -152,9 +162,16 @@ class App(tk.Tk):
         hm = tk.Menu(mb, tearoff=0)
         hm.add_command(label="Mouse & keyboard controls", command=self.show_controls)
         hm.add_command(label="SolidWorks import steps", command=self.show_sw_help)
+        hm.add_separator()
+        hm.add_command(label="Check for updates...", command=lambda: self.check_updates(silent=False))
+        hm.add_checkbutton(label="Check for updates at startup", variable=self.v_auto_upd,
+                           command=self._toggle_auto_upd)
+        hm.add_command(label="Open GitHub page", command=lambda: webbrowser.open(
+            f"https://github.com/{updater.REPO}"))
+        hm.add_separator()
         hm.add_command(label="About", command=lambda: messagebox.showinfo(
             APP, f"{APP} v{VERSION}\nMulti-element front wing point-cloud generator\n"
-                 "for SolidWorks Curve Through XYZ Points."))
+                 f"for SolidWorks Curve Through XYZ Points.\n\ngithub.com/{updater.REPO}"))
         mb.add_cascade(label="Help", menu=hm)
         self.config(menu=mb)
 
@@ -1934,6 +1951,171 @@ PLAN VIEW
 GENERAL
   Ctrl+Z / Ctrl+Y undo / redo, Ctrl+S save project, Ctrl+O open, Ctrl+E export
 """)
+
+    # ================================================================ updates
+    def _toggle_auto_upd(self):
+        self._upd_cfg["auto_check"] = bool(self.v_auto_upd.get())
+        updater.save_config(self._upd_cfg)
+
+    def _run_bg(self, work, done, poll_ms=150):
+        """Run work() in a thread; call done(result, error) back on the Tk thread."""
+        box = {}
+
+        def target():
+            try:
+                box["res"] = work()
+            except Exception as ex:  # noqa
+                box["err"] = ex
+        th = threading.Thread(target=target, daemon=True)
+        th.start()
+
+        def poll():
+            if th.is_alive():
+                self.after(poll_ms, poll)
+            else:
+                done(box.get("res"), box.get("err"))
+        self.after(poll_ms, poll)
+
+    def check_updates(self, silent=False):
+        if self._upd_busy:
+            return
+        self._upd_busy = True
+        if not silent:
+            self.set_status("Checking for updates...")
+
+        def done(info, err):
+            self._upd_busy = False
+            if err is not None:
+                if not silent:
+                    messagebox.showwarning(APP, f"Could not check for updates:\n{err}")
+                self.set_status("Update check failed" if not silent else "Ready")
+                return
+            if updater.is_newer(info["version"], VERSION):
+                if silent and info["version"] == self._upd_cfg.get("skip_version"):
+                    self.set_status(f"v{info['version']} is available (skipped) - Help > Check for updates")
+                    return
+                self.set_status(f"Update available: v{info['version']}")
+                self.show_update_dialog(info)
+            else:
+                self.set_status(f"Up to date (v{VERSION})")
+                if not silent:
+                    messagebox.showinfo(APP, f"You have the latest version (v{VERSION}).")
+        self._run_bg(updater.fetch_latest, done)
+
+    def show_update_dialog(self, info):
+        w = tk.Toplevel(self)
+        w.title("Update available")
+        w.transient(self)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"A new version of {APP} is available", style="Head.TLabel").pack(anchor="w")
+        ttk.Label(f, text=f"Installed: v{VERSION}      Latest: v{info['version']}").pack(anchor="w", pady=(4, 6))
+        notes = (info.get("notes") or "").strip()
+        if notes:
+            t = tk.Text(f, height=7, width=64, wrap="word", font=("Segoe UI", 9))
+            t.insert("1.0", notes)
+            t.configure(state="disabled")
+            t.pack(fill="x", pady=4)
+        auto = tk.BooleanVar(value=self.v_auto_upd.get())
+        ttk.Checkbutton(f, text="Check for updates when the app starts", variable=auto).pack(anchor="w", pady=4)
+        bf = ttk.Frame(f)
+        bf.pack(fill="x", pady=(6, 0))
+
+        def close(skip=False):
+            self.v_auto_upd.set(auto.get())
+            self._upd_cfg["auto_check"] = bool(auto.get())
+            if skip:
+                self._upd_cfg["skip_version"] = info["version"]
+            updater.save_config(self._upd_cfg)
+            w.destroy()
+
+        if updater.is_frozen() and info.get("url"):
+            ttk.Button(bf, text="Update now", style="Accent.TButton",
+                       command=lambda: (close(), self.do_update(info))).pack(side="left")
+        else:
+            ttk.Button(bf, text="Open download page", style="Accent.TButton",
+                       command=lambda: (close(), webbrowser.open(info["page"]))).pack(side="left")
+        ttk.Button(bf, text="Skip this version", command=lambda: close(skip=True)).pack(side="left", padx=6)
+        ttk.Button(bf, text="Later", command=close).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW", close)
+        w.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - w.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - w.winfo_height()) // 3
+        w.geometry(f"+{max(0, x)}+{max(0, y)}")
+        w.grab_set()
+
+    def do_update(self, info):
+        ans = messagebox.askyesnocancel(APP, f"Update to v{info['version']}.\n\nThe app restarts when the update "
+                                             f"is installed. Save your project first?")
+        if ans is None:
+            return
+        if ans:
+            self.save_project()
+        exe, dest = updater.target_paths()
+        state = {"done": 0, "total": info.get("size") or 0, "cancel": False}
+
+        w = tk.Toplevel(self)
+        w.title("Updating")
+        w.transient(self)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=14)
+        f.pack(fill="both", expand=True)
+        lab = tk.StringVar(value=f"Downloading v{info['version']}...")
+        ttk.Label(f, textvariable=lab, width=52).pack(anchor="w")
+        bar = ttk.Progressbar(f, length=380, mode="determinate", maximum=100)
+        bar.pack(pady=8)
+        ttk.Button(f, text="Cancel", command=lambda: state.update(cancel=True)).pack(anchor="e")
+        w.protocol("WM_DELETE_WINDOW", lambda: state.update(cancel=True))
+        w.grab_set()
+
+        def work():
+            target = dest
+            try:
+                with open(target + ".probe", "wb"):
+                    pass
+                os.remove(target + ".probe")
+            except OSError:  # EXE folder not writable -> download to temp
+                import tempfile
+                target = os.path.join(tempfile.gettempdir(), "FrontWingDesigner_update.exe")
+            return updater.download(info["url"], target, info.get("size") or 0,
+                                    progress=lambda d, t: state.update(done=d, total=t),
+                                    cancelled=lambda: state["cancel"])
+
+        def tick():
+            if not w.winfo_exists():
+                return
+            tot = state["total"] or 1
+            bar["value"] = 100.0 * state["done"] / tot
+            lab.set(f"Downloading v{info['version']}...  {state['done'] / 1048576:.1f} / {tot / 1048576:.1f} MB")
+            self.after(120, tick)
+
+        def done(path, err):
+            if w.winfo_exists():
+                w.grab_release()
+                w.destroy()
+            if err is not None:
+                for p in (dest, dest + ".part"):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                if not state["cancel"]:
+                    messagebox.showerror(APP, f"Update failed:\n{err}\n\nYou can download it manually from\n"
+                                              f"{info['page']}")
+                return
+            try:
+                mode = updater.install_and_restart(path)
+            except Exception as ex:  # noqa
+                messagebox.showerror(APP, f"Could not install the update:\n{ex}\n\nThe new EXE was saved to:\n{path}")
+                return
+            if mode == "scheduled":
+                messagebox.showinfo(APP, "The update will be installed as soon as the app closes, "
+                                         "then it will start again automatically.")
+            self.destroy()
+
+        tick()
+        self._run_bg(work, done)
 
     def _on_close(self):
         if messagebox.askyesno(APP, "Exit Front Wing Designer?\n(Unsaved changes will be lost)"):
