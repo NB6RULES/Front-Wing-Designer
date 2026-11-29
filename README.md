@@ -5,6 +5,8 @@
     <img src="https://img.shields.io/badge/Download-FrontWingDesigner.exe-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download FrontWingDesigner.exe">
   </a>
   <br>
+  <sub>or go to <b><a href="https://nadecbiju.me/frontwing">nadecbiju.me/frontwing</a></b> (always the latest build)</sub>
+  <br>
   <a href="https://github.com/NB6RULES/Front-Wing-Designer/releases/latest"><img src="https://img.shields.io/github/v/release/NB6RULES/Front-Wing-Designer?label=latest&style=flat-square" alt="latest release"></a>
   <a href="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml"><img src="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml/badge.svg" alt="build"></a>
 </p>
