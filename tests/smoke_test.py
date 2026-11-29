@@ -29,5 +29,16 @@ m.apply_planform(range(m.n_elem()), sweep=5, dihedral=-2, taper=0.9, twist=-2)
 m.endplate.footplate = True
 with tempfile.TemporaryDirectory() as d:
     root, files = m.export(d)
-    print(len(files), "files exported OK")
+    print(len(files), "files exported OK (flat endplate)")
     assert any("Path_E1" in f for f in files)
+
+# curved / toed / canted endplate with aerofoil plan section
+ep = m.endplate
+ep.toe_angle, ep.rear_curve_offset, ep.rear_curve_start, ep.cant_angle = 3.0, 40.0, 40.0, 4.0
+ep.section = "Aerofoil (rounded LE)"
+assert m.tip_extension_y() is not None
+with tempfile.TemporaryDirectory() as d:
+    root, files = m.export(d)
+    assert any("TipExtension" in f for f in files)
+    assert any("EP_midsurface" in f for f in files) and any("EP_section" in f for f in files)
+    print(len(files), "files exported OK (curved endplate)")

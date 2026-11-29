@@ -34,6 +34,7 @@ startup check off in the same menu. (Auto-update is included from v1.2 onwards. 
 - **Side profile editor:** pick any plane, then drag elements, scroll to change angle, Ctrl+scroll to change chord, and pivot about the LE, 25% chord or TE. It shows live slot gap and overlap, clash detection and a ground-clearance check.
 - **Planform helper:** sweep, dihedral, taper and twist
 - **Endplate:** rectangle, raked or freeform (drag the corners), auto-fit, corner radius, thickness and an optional footplate. Ride height can be set in one click.
+- **Curved / angled endplates for outwash:** toe-out (with a chosen pivot), a smooth rear curve kicking outboard around the front tyre, front curve (for an S shape), cant (lean) angle, and constant-thickness or aerofoil plan section. Presets are included. The export adds mid-surface or section loft curves, a trim outline and tip-extension profiles, and the tip-to-endplate gaps are checked live.
 - **Sweep path:** through the LE, 25%, 50%, TE or any chord %, as a spline or a straight line, with LE and TE guide curves for SolidWorks sweeps and lofts
 - **SolidWorks-style 3D view:** rotate, pan, zoom to the cursor, tilt, a **Space-bar view selector** (standard views, Isometric/Trimetric/Dimetric, saved views) and zoom to fit. There is also a plan view.
 - **Export:** profiles, endplate, footplate, paths and guides as `.txt`, plus a project `.json`, a section table `.csv` and a SolidWorks import guide

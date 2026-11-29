@@ -37,7 +37,7 @@ for _k in list(matplotlib.rcParams.keys()):
 
 from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_NACA, COMMON_NACA5,
                        AIRFOIL_KINDS, airfoil_label, PATH_REFS,
-                       PATH_TYPES, SIDES, EP_SHAPES, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
+                       PATH_TYPES, SIDES, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
                        min_dist, loops_intersect, solidworks_guide, natural_cubic)
 import updater
 
@@ -475,7 +475,31 @@ class App(tk.Tk):
                           "right-click a point to delete it.", style="Small.TLabel",
                   foreground="#555").grid(row=2, column=0, columnspan=3, sticky="w", padx=6)
 
-        f = self._lf(p, "Footplate", 3)
+        f = self._lf(p, "Plan shape - outwash around the front tyre", 3)
+        self.v_ep_preset = tk.StringVar(value="Flat")
+        self._row(f, 0, "Preset", self.v_ep_preset, 26, "combo", list(EP_PLAN_PRESETS), cmd=self.apply_ep_preset)
+        prow = [("toe_angle", "Toe-out angle", "deg, + = rear outboard"),
+                ("toe_pivot_pct", "Toe pivot", "% length from front"),
+                ("rear_curve_offset", "Rear curve offset at TE", "mm, + = outboard"),
+                ("rear_curve_start", "Rear curve starts at", "% length"),
+                ("front_curve_offset", "Front curve offset at LE", "mm, + = outboard"),
+                ("front_curve_end", "Front curve ends at", "% length"),
+                ("cant_angle", "Cant (lean) angle", "deg, + = top outboard")]
+        for i, (k, lab, tip) in enumerate(prow):
+            self._row(f, 1 + i, lab, ev(k), 9, cmd=self.apply_endplate, tip=tip)
+        self._row(f, 8, "Plan section", ev("section"), 22, "combo", EP_SECTIONS, cmd=self.apply_endplate)
+        self._row(f, 9, "Loft sections exported", ev("n_slices"), 9, cmd=self.apply_endplate, tip="count")
+        self._row(f, 10, "Tip extension for trimming", ev("extend_tips", "b"), kind="check", cmd=self.apply_endplate)
+        self._row(f, 11, "Extension past face", ev("tip_margin"), 9, cmd=self.apply_endplate, tip="mm")
+        ttk.Button(f, text="Apply plan shape", style="Accent.TButton", command=self.apply_endplate).grid(
+            row=12, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        ttk.Label(f, text="Toe-out and a rear 'kick' turn the flow outboard around the front tyre. "
+                          "Curves are smooth (tangent to the flat front part). The Plan view shows the shape; "
+                          "tip gaps to the curved face are listed in Section > Checks.",
+                  style="Small.TLabel", foreground="#555", wraplength=360).grid(row=13, column=0, columnspan=3,
+                                                                                sticky="w", padx=6)
+
+        f = self._lf(p, "Footplate", 4)
         self._row(f, 0, "Add footplate", ev("footplate", "b"), kind="check", cmd=self.apply_endplate)
         for i, (k, lab) in enumerate([("fp_inboard", "Width inboard of endplate"),
                                       ("fp_outboard", "Width outboard of endplate"),
@@ -486,7 +510,7 @@ class App(tk.Tk):
         ttk.Button(f, text="Apply footplate", command=self.apply_endplate).grid(
             row=6, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "Ride height", 4)
+        f = self._lf(p, "Ride height", 5)
         self.v_rh = tk.StringVar(value="100")
         self._row(f, 0, "Set ride height to", self.v_rh, 9, tip="mm (endplate bottom)")
         ttk.Button(f, text="Move whole wing to this ride height", command=self.set_rh).grid(
@@ -824,7 +848,8 @@ class App(tk.Tk):
         ep = m.endplate
         for k, v in self.ep_vars.items():
             val = getattr(ep, k)
-            v.set(val if isinstance(v, tk.BooleanVar) else (val if isinstance(val, str) else fmt(val, 2)))
+            v.set(val if isinstance(v, tk.BooleanVar) else (val if isinstance(val, str) else
+                                                             (str(val) if isinstance(val, int) else fmt(val, 2))))
         self.v_pref.set(s.path_ref)
         self.v_pcust.set(fmt(s.path_custom_pct, 1))
         self.v_ptype.set(s.path_type)
@@ -967,9 +992,19 @@ class App(tk.Tk):
             ax.text(x1, sg * st.y, " " + st.name, fontsize=7, va="center")
         if m.endplate.enabled:
             v = m.endplate_vertices()
-            yi, yo = m.endplate_faces_y()
-            ax.fill([v[:, 0].min(), v[:, 0].max(), v[:, 0].max(), v[:, 0].min()],
-                    [sg * yi, sg * yi, sg * yo, sg * yo], color="0.4", alpha=0.6, label="Endplate")
+            zb, zt = float(v[:, 1].min()), float(v[:, 1].max())
+            for z, alpha, lab in ((zb, 0.65, "Endplate (bottom)"), (zt, 0.25, "Endplate (top)")):
+                span = m.endplate_x_span(z + (0.5 if z == zb else -0.5))
+                if span is None:
+                    continue
+                xs = np.linspace(span[0], span[1], 60)
+                yi, yo = m.endplate_faces_at(xs, np.full_like(xs, z))
+                ax.fill(np.concatenate([xs, xs[::-1]]), sg * np.concatenate([yi, yo[::-1]]), color="0.35",
+                        alpha=alpha, label=lab, lw=0)
+            ye = m.tip_extension_y()
+            if ye is not None:
+                ax.plot([x0, x1], [sg * ye] * 2, color="#9467bd", lw=0.8, ls=":")
+                ax.text(x1, sg * ye, " tip extension", fontsize=7, va="center", color="#9467bd")
             if m.endplate.footplate:
                 fo = m.footplate_outline()
                 ax.plot(np.append(fo[:, 0], fo[0, 0]), sg * np.append(fo[:, 1], fo[0, 1]), color="0.3", lw=1)
@@ -1279,18 +1314,28 @@ class App(tk.Tk):
         ep = m.endplate
         if ep.enabled and self.v3_ep.get():
             ol = m.endplate_outline(spacing=8.0)
-            yi, yo = m.endplate_faces_y()
+            oyi, oyo = m.endplate_faces_at(ol[:, 0], ol[:, 1])
+            vv = m.endplate_vertices()
+            zs = np.linspace(vv[:, 1].min() + 0.3, vv[:, 1].max() - 0.3, 14)
+            rows_x, rows_z = [], []
+            for z in zs:
+                span = m.endplate_x_span(z)
+                if span is not None:
+                    rows_x.append(np.linspace(span[0], span[1], 30))
+                    rows_z.append(np.full(30, z))
+            GX, GZ = np.array(rows_x), np.array(rows_z)
+            GYi, GYo = m.endplate_faces_at(GX, GZ)
             for sd in sides:
+                for GY in (GYi, GYo):
+                    ax.plot_surface(GX, sd * GY, GZ, color="0.6", alpha=0.6, linewidth=0, antialiased=False,
+                                    shade=True, zorder=2)
                 n = len(ol)
-                quads = []
-                for i in range(n):
-                    a, b = ol[i], ol[(i + 1) % n]
-                    quads.append([(a[0], sd * yi, a[1]), (b[0], sd * yi, b[1]),
-                                  (b[0], sd * yo, b[1]), (a[0], sd * yo, a[1])])
-                # equal-length polygons per collection (ragged lists break some matplotlib versions)
-                for faces in ([[(x, sd * yi, z) for x, z in ol]], [[(x, sd * yo, z) for x, z in ol]], quads):
-                    self._add_poly(ax, faces, facecolor="0.55", edgecolor="none", alpha=0.55, zorder=2)
-            allP.append(np.column_stack([ol[:, 0], np.full(len(ol), yo), ol[:, 1]]))
+                quads = [[(ol[i, 0], sd * oyi[i], ol[i, 1]), (ol[(i + 1) % n, 0], sd * oyi[(i + 1) % n], ol[(i + 1) % n, 1]),
+                          (ol[(i + 1) % n, 0], sd * oyo[(i + 1) % n], ol[(i + 1) % n, 1]), (ol[i, 0], sd * oyo[i], ol[i, 1])]
+                         for i in range(n)]
+                self._add_poly(ax, quads, facecolor="0.45", edgecolor="none", alpha=0.7, zorder=2)
+                ax.plot(ol[:, 0], sd * oyo, ol[:, 1], color="0.25", lw=0.6, zorder=5)
+            allP.append(np.column_stack([ol[:, 0], oyo, ol[:, 1]]))
             if ep.footplate:
                 fo = m.footplate_outline(spacing=8.0)
                 zb = float(m.endplate_vertices()[:, 1].min())
@@ -1773,8 +1818,14 @@ class App(tk.Tk):
                     if v.get() == "Custom" and ep.shape != "Custom" and len(ep.custom_pts) < 3:
                         self.model.to_custom_endplate()
                     ep.shape = v.get()
+                elif k == "section":
+                    ep.section = v.get()
+                elif k == "n_slices":
+                    ep.n_slices = max(2, min(40, int(fnum(v, "loft sections"))))
                 else:
                     setattr(ep, k, fnum(v, k))
+            if not 0 <= ep.rear_curve_start < 100 or not 0 < ep.front_curve_end <= 100:
+                raise ValueError("Curve start / end must be a % of the endplate length (0-100)")
             if ep.shape != "Custom" and ep.z_top <= ep.z_bottom:
                 raise ValueError("Endplate top Z must be above bottom Z")
             if ep.shape != "Custom" and ep.x_rear <= ep.x_front:
@@ -1783,6 +1834,16 @@ class App(tk.Tk):
         if self.guard(f):
             self.refresh_all()
             self.set_status("Endplate updated")
+
+    def apply_ep_preset(self):
+        vals = EP_PLAN_PRESETS[self.v_ep_preset.get()]
+        keys = ("toe_angle", "toe_pivot_pct", "rear_curve_offset", "rear_curve_start",
+                "front_curve_offset", "front_curve_end", "cant_angle")
+        for k, val in zip(keys, vals):
+            self.ep_vars[k].set(fmt(val, 2))
+        self.apply_endplate()
+        if self.nb_view.index("current") == 0:
+            self.nb_view.select(2)
 
     def autofit_ep(self):
         def f():

@@ -45,6 +45,14 @@ PATH_REFS = ["Leading edge (0%)", "Quarter chord (25%)", "Mid chord (50%)",
 PATH_TYPES = ["Spline through all stations", "Straight (midplane -> endplate)"]
 SIDES = ["-Y (left)", "+Y (right)"]
 EP_SHAPES = ["Rectangle", "Raked", "Custom"]
+EP_SECTIONS = ["Constant thickness", "Aerofoil (rounded LE)"]
+EP_PLAN_PRESETS = {   # toe, pivot%, rear offset, rear start%, front offset, front end%, cant
+    "Flat": (0.0, 0.0, 0.0, 50.0, 0.0, 25.0, 0.0),
+    "Toe-out 5 deg": (5.0, 0.0, 0.0, 50.0, 0.0, 25.0, 0.0),
+    "Curved outwash (rear kick)": (0.0, 0.0, 40.0, 40.0, 0.0, 25.0, 0.0),
+    "S-curve (in at LE, out at TE)": (0.0, 0.0, 35.0, 45.0, -10.0, 30.0, 0.0),
+    "Toe-out + outboard cant": (3.0, 0.0, 20.0, 50.0, 0.0, 25.0, 5.0),
+}
 PIVOTS = ["Leading edge", "Quarter chord", "Trailing edge"]
 PIVOT_FRAC = {"Leading edge": 0.0, "Quarter chord": 0.25, "Trailing edge": 1.0}
 
@@ -108,6 +116,18 @@ class Endplate:
     fp_inset_front: float = 20.0
     fp_inset_rear: float = 20.0
     fp_thickness: float = 6.0
+    # plan-view shape (outwash) - all offsets + = outboard (away from car centreline)
+    toe_angle: float = 0.0              # deg, rear swings outboard
+    toe_pivot_pct: float = 0.0          # % of endplate length from the front
+    rear_curve_offset: float = 0.0      # mm at the trailing edge, smooth (quadratic) curve
+    rear_curve_start: float = 50.0      # % of length where the rear curve starts
+    front_curve_offset: float = 0.0     # mm at the leading edge
+    front_curve_end: float = 25.0       # % of length where the front curve ends
+    cant_angle: float = 0.0             # deg, + = top leans outboard
+    section: str = "Constant thickness"
+    n_slices: int = 7                   # horizontal section curves exported for lofting
+    extend_tips: bool = True            # curved endplate: export a tip-extension profile to trim
+    tip_margin: float = 3.0             # mm the extension goes past the furthest face point
 
 
 @dataclass
@@ -742,22 +762,141 @@ class WingModel:
         return densify_closed(f, spacing)
 
     def endplate_faces_y(self):
+        """Base (flat-plate) inner / outer face Y, before any toe / curve / cant."""
         ep = self.endplate
         y_in = self.end().y + ep.y_gap
         return y_in, y_in + ep.thickness
 
+    def endplate_is_flat(self):
+        ep = self.endplate
+        return (abs(ep.toe_angle) < 1e-9 and abs(ep.rear_curve_offset) < 1e-9 and
+                abs(ep.front_curve_offset) < 1e-9 and abs(ep.cant_angle) < 1e-9 and
+                ep.section == "Constant thickness")
+
+    def endplate_xrange(self):
+        v = self.endplate_vertices()
+        return float(v[:, 0].min()), float(v[:, 0].max())
+
+    def endplate_dy(self, x, z):
+        """Outboard offset of the endplate mid-surface from the flat plate at (x, z)."""
+        ep = self.endplate
+        x = np.asarray(x, float)
+        z = np.asarray(z, float)
+        x0, x1 = self.endplate_xrange()
+        L = max(x1 - x0, 1e-6)
+        s = (x - x0) / L
+        dy = (s - ep.toe_pivot_pct / 100.0) * L * math.tan(math.radians(ep.toe_angle))
+        if ep.rear_curve_offset:
+            sa = np.clip(ep.rear_curve_start / 100.0, 0.0, 0.99)
+            u = np.clip((s - sa) / (1.0 - sa), 0.0, None)
+            dy = dy + ep.rear_curve_offset * u ** 2
+        if ep.front_curve_offset:
+            sf = np.clip(ep.front_curve_end / 100.0, 0.01, 1.0)
+            u = np.clip((sf - s) / sf, 0.0, None)
+            dy = dy + ep.front_curve_offset * u ** 2
+        zb = float(self.endplate_vertices()[:, 1].min())
+        dy = dy + (z - zb) * math.tan(math.radians(ep.cant_angle))
+        return dy
+
+    def endplate_half_thickness(self, x):
+        ep = self.endplate
+        x = np.asarray(x, float)
+        if ep.section == "Constant thickness":
+            return np.full_like(x, ep.thickness / 2.0)
+        x0, x1 = self.endplate_xrange()
+        s = np.clip((x - x0) / max(x1 - x0, 1e-6), 0.0, 1.0)
+        f = (0.2969 * np.sqrt(s) - 0.1260 * s - 0.3516 * s ** 2 + 0.2843 * s ** 3 - 0.1036 * s ** 4) / 0.10015
+        return np.maximum(ep.thickness / 2.0 * f, 0.4)
+
+    def endplate_faces_at(self, x, z):
+        """Inner / outer face Y (unsigned) of the shaped endplate at points (x, z)."""
+        y_in, _ = self.endplate_faces_y()
+        mid = y_in + self.endplate.thickness / 2.0 + self.endplate_dy(x, z)
+        h = self.endplate_half_thickness(x)
+        return mid - h, mid + h
+
+    def endplate_x_span(self, z):
+        """x-extent of the (filleted) side outline at height z, or None."""
+        ol = fillet_polygon(self.endplate_vertices(), self.endplate.corner_r)
+        xs = []
+        n = len(ol)
+        for i in range(n):
+            (xa, za), (xb, zb) = ol[i], ol[(i + 1) % n]
+            if (za - z) * (zb - z) <= 0 and abs(zb - za) > 1e-12:
+                xs.append(xa + (z - za) * (xb - xa) / (zb - za))
+        if len(xs) < 2:
+            return None
+        return min(xs), max(xs)
+
+    def endplate_slice_levels(self, n=None, pad=5.0):
+        v = self.endplate_vertices()
+        n = int(n or self.endplate.n_slices)
+        return np.linspace(v[:, 1].min() - pad, v[:, 1].max() + pad, max(2, n))
+
+    def endplate_mid_curve(self, z, pad=10.0, npts=60):
+        """Mid-surface curve at height z, over the full endplate length (+pad) -> N x 3 (x, y, z)."""
+        x0, x1 = self.endplate_xrange()
+        xs = np.linspace(x0 - pad, x1 + pad, npts)
+        y_in, _ = self.endplate_faces_y()
+        ys = y_in + self.endplate.thickness / 2.0 + self.endplate_dy(xs, np.full_like(xs, z))
+        return np.column_stack([xs, ys, np.full_like(xs, z)])
+
+    def endplate_section_loop(self, z, pad=10.0, npts=60):
+        """Closed horizontal section (inner face forward, outer face back) at height z."""
+        x0, x1 = self.endplate_xrange()
+        xs = x0 - pad + (x1 - x0 + 2 * pad) * cosine_x(npts)
+        zz = np.full_like(xs, z)
+        yi, yo = self.endplate_faces_at(xs, zz)
+        return np.vstack([np.column_stack([xs, yi, zz]), np.column_stack([xs[::-1][1:-1], yo[::-1][1:-1], zz[1:-1]])])
+
+    def endplate_tip_gaps(self):
+        """Gap between the endplate inner face and each element's tip profile (LE, TE)."""
+        end = self.end()
+        out = []
+        for ei, e in enumerate(self.elements):
+            sec = end.sections[ei]
+            g = []
+            for fr in (0.0, 1.0):
+                x, z = self.chord_point(sec, fr)
+                yi, _ = self.endplate_faces_at(np.array([x]), np.array([z]))
+                g.append(float(yi[0] - end.y))
+            out.append((e.name, g[0], g[1]))
+        return out
+
+    def tip_extension_y(self):
+        """Y for the tip-extension profile (past the endplate inner face everywhere), or None."""
+        ep = self.endplate
+        if not ep.enabled or not ep.extend_tips or self.endplate_is_flat():
+            return None
+        end = self.end()
+        far = end.y
+        for ei in range(self.n_elem()):
+            X, Z = self.section_loop(ei, end.sections[ei])
+            yi, _ = self.endplate_faces_at(X, Z)
+            far = max(far, float(yi.max()))
+        return far + ep.tip_margin
+
     def footplate_outline(self, spacing=4.0):
-        """Footplate outline in (x, y_unsigned) coordinates."""
+        """Footplate outline in (x, y_unsigned) coordinates - follows the endplate's plan shape."""
         ep = self.endplate
         v = self.endplate_vertices()
-        y_in, y_out = self.endplate_faces_y()
+        zb = float(v[:, 1].min())
         x0 = v[:, 0].min() + ep.fp_inset_front
         x1 = v[:, 0].max() - ep.fp_inset_rear
-        y0 = max(0.0, y_in - ep.fp_inboard)
-        y1 = y_out + ep.fp_outboard
-        rect = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
-        r = min(ep.corner_r, 0.45 * (y1 - y0), 0.45 * (x1 - x0))
-        return densify_closed(fillet_polygon(rect, r), spacing)
+        if self.endplate_is_flat():
+            y_in, y_out = self.endplate_faces_y()
+            y0 = max(0.0, y_in - ep.fp_inboard)
+            y1 = y_out + ep.fp_outboard
+            rect = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+            r = min(ep.corner_r, 0.45 * (y1 - y0), 0.45 * (x1 - x0))
+            return densify_closed(fillet_polygon(rect, r), spacing)
+        xs = np.linspace(x0, x1, 16)
+        yi, yo = self.endplate_faces_at(xs, np.full_like(xs, zb))
+        inner = np.column_stack([xs, np.maximum(0.0, yi - ep.fp_inboard)])
+        outer = np.column_stack([xs, yo + ep.fp_outboard])
+        poly = np.vstack([inner, outer[::-1]])
+        r = min(ep.corner_r, 0.45 * float((outer[:, 1] - inner[:, 1]).min()), 0.45 * (x1 - x0))
+        return densify_closed(fillet_polygon(poly, r, n_arc=6), spacing)
 
     # ---------------- paths ----------------
     def path_fraction(self) -> float:
@@ -768,7 +907,7 @@ class WingModel:
             return m[s.path_ref]
         return float(s.path_custom_pct) / 100.0
 
-    def curve_points(self, ei: int, frac: float, straight=None, densify=None):
+    def curve_points(self, ei: int, frac: float, straight=None, densify=None, with_ext=False):
         """Spanwise curve through the chord point 'frac' of element ei -> N x 3 (x, y_unsigned, z)."""
         s = self.settings
         if straight is None:
@@ -777,6 +916,10 @@ class WingModel:
             densify = int(s.path_densify)
         sts = [self.mid(), self.end()] if straight else self.stations_sorted()
         P = np.array([[*self.chord_point(st.sections[ei], frac), st.y] for st in sts])  # x, z, y
+        if with_ext:
+            ye = self.tip_extension_y()
+            if ye is not None and ye > P[-1, 2] + 0.01:
+                P = np.vstack([P, [P[-1, 0], P[-1, 1], ye]])
         pts = np.column_stack([P[:, 0], P[:, 2], P[:, 1]])
         if densify and densify > len(pts):
             yq = np.linspace(pts[0, 1], pts[-1, 1], densify)
@@ -817,6 +960,14 @@ class WingModel:
             zb = float(self.endplate_vertices()[:, 1].min())
             lines.append(f"Endplate bottom (ride height ref): Z = {zb:.1f} mm"
                          + ("" if zb >= mc else f"   ** BELOW {mc:.0f} mm **"))
+            ye = self.tip_extension_y()
+            for nm, gle, gte in self.endplate_tip_gaps():
+                flag = ""
+                if max(abs(gle), abs(gte)) > 2.0:
+                    flag = "   (covered by tip extension)" if ye is not None else "   ** tip not on endplate face **"
+                lines.append(f"Tip gap {nm} -> endplate face: LE {gle:+.1f}  TE {gte:+.1f} mm{flag}")
+            if ye is not None:
+                lines.append(f"Tip extension profile at |Y| = {ye:.1f} mm -> trim wing with endplate inner face")
         return lines
 
     # ---------------- serialisation ----------------
@@ -894,16 +1045,37 @@ class WingModel:
                         pts = pts[:-1]
                     write(os.path.join("profiles", f"P{si:02d}_{safe_name(st.name)}_E{ei+1}_{safe_name(e.name)}.txt"),
                           pts, close=sharp or s.close_blunt_te)
+            ye = self.tip_extension_y()
+            if ye is not None:
+                end = self.end()
+                for ei, e in enumerate(self.elements):
+                    X, Z = self.section_loop(ei, end.sections[ei])
+                    pts = np.column_stack([X, np.full_like(X, ye), Z])
+                    sharp = np.hypot(X[0] - X[-1], Z[0] - Z[-1]) < 1e-6
+                    if sharp:
+                        pts = pts[:-1]
+                    write(os.path.join("profiles", f"P{len(sts):02d}_TipExtension_E{ei+1}_{safe_name(e.name)}.txt"),
+                          pts, close=sharp or s.close_blunt_te)
         if self.endplate.enabled:
             if o["endplate"]:
                 ol = self.endplate_outline()
-                y_in, y_out = self.endplate_faces_y()
-                for tag, yy in (("inner_face", y_in), ("outer_face", y_out)):
+                yi, yo = self.endplate_faces_at(ol[:, 0], ol[:, 1])
+                for tag, yy in (("inner_face", yi), ("outer_face", yo)):
                     write(os.path.join("endplate", f"Endplate_{tag}.txt"),
-                          np.column_stack([ol[:, 0], np.full(len(ol), yy), ol[:, 1]]), close=True)
+                          np.column_stack([ol[:, 0], yy, ol[:, 1]]), close=True)
+                y_in, _ = self.endplate_faces_y()
                 v = self.endplate_vertices()
                 write(os.path.join("endplate", "Endplate_corner_vertices_inner.txt"),
                       np.column_stack([v[:, 0], np.full(len(v), y_in), v[:, 1]]), close=True)
+                if not self.endplate_is_flat():
+                    write(os.path.join("endplate", "Endplate_side_outline_for_trim.txt"),
+                          np.column_stack([ol[:, 0], np.full(len(ol), y_in), ol[:, 1]]), close=True)
+                    for k, zz in enumerate(self.endplate_slice_levels()):
+                        write(os.path.join("endplate", "surface", f"EP_midsurface_{k:02d}_Z{zz:.0f}.txt"),
+                              self.endplate_mid_curve(zz))
+                        if self.endplate.section != "Constant thickness":
+                            write(os.path.join("endplate", "sections", f"EP_section_{k:02d}_Z{zz:.0f}.txt"),
+                                  self.endplate_section_loop(zz), close=True)
             if o["footplate"] and self.endplate.footplate:
                 fo = self.footplate_outline()
                 zb = float(self.endplate_vertices()[:, 1].min())
@@ -916,12 +1088,12 @@ class WingModel:
             frac = self.path_fraction()
             for ei, e in enumerate(self.elements):
                 write(os.path.join("paths", f"Path_E{ei+1}_{safe_name(e.name)}_{int(round(frac*100))}pc.txt"),
-                      self.curve_points(ei, frac))
+                      self.curve_points(ei, frac, with_ext=True))
                 if o["guides"]:
                     write(os.path.join("paths", f"Guide_E{ei+1}_{safe_name(e.name)}_LE.txt"),
-                          self.curve_points(ei, 0.0))
+                          self.curve_points(ei, 0.0, with_ext=True))
                     write(os.path.join("paths", f"Guide_E{ei+1}_{safe_name(e.name)}_TE.txt"),
-                          self.curve_points(ei, 1.0))
+                          self.curve_points(ei, 1.0, with_ext=True))
         if o["json"]:
             p = os.path.join(root, f"{safe_name(s.wing_name)}.fwd.json")
             os.makedirs(root, exist_ok=True)
@@ -1002,6 +1174,22 @@ FOLDERS
    Guide curves = Guide_E#_LE and Guide_E#_TE.  Untick Merge result.
 
 5) ENDPLATE / FOOTPLATE
+   CURVED / TOED / CANTED ENDPLATE (outwash) - exported when the plan shape is not flat:
+     a) Import every endplate/surface/EP_midsurface_*.txt (horizontal mid-surface curves).
+        Insert > Surface > Loft through them (bottom to top)  -> curved sheet.
+     b) Insert > Boss/Base > Thicken, thickness = endplate thickness, "both sides".
+     c) Sketch Endplate_side_outline_for_trim.txt on a plane parallel to Top Plane
+        (Convert Entities), Extruded Cut > Through All - Both, tick "Flip side to cut"
+        so only the endplate outline is kept.
+     Aerofoil section: instead of a+b, Loft a SOLID through endplate/sections/EP_section_*.txt.
+     d) WING TIPS: a curved endplate is not parallel to the flat tip profile, so the export adds a
+        Pnn_TipExtension_E# profile just past the endplate (paths/guides run to it too).
+        Sweep/loft each element out to that extension, then trim the overhang:
+        Insert > Cut > With Surface, pick the endplate's INNER face, keep the inboard side
+        (or Combine > Subtract the endplate body from the wing bodies).
+     Endplate_inner_face / _outer_face.txt are the trimmed outline drawn ON the curved faces
+     (handy as a check or as loft guide curves).
+   FLAT ENDPLATE:
    Import Endplate_inner_face.txt, sketch on a plane through it (parallel to Top
    Plane), Convert Entities, Extruded Boss outboard by the endplate thickness.
    Endplate_corner_vertices_inner.txt gives the exact corner points if you prefer
