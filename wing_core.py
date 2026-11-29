@@ -1,0 +1,1018 @@
+"""
+wing_core.py - geometry engine for Front Wing Designer
+=====================================================
+
+Coordinate system (matches the F4 CAD / Star-CCM+ convention):
+    X  = streamwise, positive rearward
+    Y  = spanwise / lateral (car centreline at Y = 0)
+    Z  = vertical, positive up, ground at Z = 0
+All internal lengths are millimetres.  Internally every station stores an
+UNSIGNED distance from the car centreline; the chosen side (-Y or +Y) is
+applied when drawing / exporting.
+
+Angle convention: positive element angle raises the trailing edge
+(i.e. more downforce for an inverted / downforce-producing profile).
+Elements rotate about their leading edge unless a different pivot is used.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import re
+from dataclasses import dataclass, field, asdict, fields
+
+import numpy as np
+from matplotlib.path import Path as MplPath
+
+VERSION = "1.0"
+
+PRESETS = [
+    "Single element",
+    "Two element (main + flap)",
+    "Three element (main + 2 flaps)",
+    "Four element (main + 3 flaps)",
+]
+
+COMMON_NACA = ["0012", "2412", "4412", "4415", "6409", "6412", "6415", "8412", "9409"]
+COMMON_NACA5 = ["23012", "23015", "24012", "25012", "33012", "43012", "23112", "24112", "44112"]
+AIRFOIL_KINDS = ["NACA 4-digit", "NACA 5-digit", "Joukowski", "Karman-Trefftz", "Imported .dat"]
+
+PATH_REFS = ["Leading edge (0%)", "Quarter chord (25%)", "Mid chord (50%)",
+             "Trailing edge (100%)", "Custom %"]
+PATH_TYPES = ["Spline through all stations", "Straight (midplane -> endplate)"]
+SIDES = ["-Y (left)", "+Y (right)"]
+EP_SHAPES = ["Rectangle", "Raked", "Custom"]
+PIVOTS = ["Leading edge", "Quarter chord", "Trailing edge"]
+PIVOT_FRAC = {"Leading edge": 0.0, "Quarter chord": 0.25, "Trailing edge": 1.0}
+
+
+# --------------------------------------------------------------------------
+# Data classes
+# --------------------------------------------------------------------------
+@dataclass
+class ElementDef:
+    name: str = "Main"
+    kind: str = "NACA 4-digit"          # one of AIRFOIL_KINDS
+    code: str = "4412"                  # NACA 4- or 5-digit code
+    cm_thickness: float = 12.0          # Joukowski / Karman-Trefftz: max thickness, % chord
+    cm_camber: float = 4.0              # Joukowski / Karman-Trefftz: max camber, % chord
+    kt_te_angle: float = 10.0           # Karman-Trefftz trailing-edge angle, deg
+    dat_name: str = ""
+    dat_upper: list = field(default_factory=list)   # [[x, z], ...] LE -> TE
+    dat_lower: list = field(default_factory=list)
+    inverted: bool = True               # True = downforce orientation
+    te_thickness: float = 0.6           # mm (0 = sharp, closed TE)
+
+
+@dataclass
+class Section:
+    chord: float = 250.0
+    angle: float = 0.0                  # deg, + = trailing edge up
+    x_le: float = 0.0
+    z_le: float = 130.0
+    camber_scale: float = 1.0
+    thickness_scale: float = 1.0
+
+
+@dataclass
+class Station:
+    name: str = "Plane"
+    y: float = 0.0                      # unsigned distance from centreline
+    role: str = "inter"                 # "mid" | "end" | "inter"
+    sections: list = field(default_factory=list)   # list[Section], one per element
+
+
+@dataclass
+class Endplate:
+    enabled: bool = True
+    shape: str = "Raked"
+    x_front: float = -40.0
+    x_rear: float = 480.0
+    z_bottom: float = 100.0
+    z_top: float = 330.0
+    front_rake: float = 15.0            # deg, + = top leans rearward
+    rear_rake: float = 0.0              # deg, + = top leans rearward
+    corner_r: float = 15.0
+    thickness: float = 10.0
+    y_gap: float = 0.0                  # inner face offset outboard of the endplate station
+    custom_pts: list = field(default_factory=list)  # [[x, z], ...] for "Custom"
+    margin_front: float = 30.0
+    margin_rear: float = 30.0
+    margin_top: float = 40.0
+    footplate: bool = False
+    fp_inboard: float = 40.0
+    fp_outboard: float = 30.0
+    fp_inset_front: float = 20.0
+    fp_inset_rear: float = 20.0
+    fp_thickness: float = 6.0
+
+
+@dataclass
+class Settings:
+    wing_name: str = "FrontWing_v1"
+    n_pts: int = 80                     # points per surface (upper/lower)
+    side: str = "-Y (left)"
+    path_ref: str = "Quarter chord (25%)"
+    path_custom_pct: float = 25.0
+    path_type: str = "Spline through all stations"
+    path_densify: int = 0               # 0 = one point per station
+    export_guides: bool = True
+    min_clearance: float = 40.0
+    units: str = "mm"
+    decimals: int = 4
+    delimiter: str = "Tab"
+    close_blunt_te: bool = False
+    off_x: float = 0.0
+    off_y: float = 0.0
+    off_z: float = 0.0
+    export_dir: str = ""
+
+
+def _dc_from_dict(cls, d):
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+
+# --------------------------------------------------------------------------
+# Airfoil maths
+# --------------------------------------------------------------------------
+def cosine_x(n: int) -> np.ndarray:
+    b = np.linspace(0.0, np.pi, int(n))
+    return 0.5 * (1.0 - np.cos(b))
+
+
+def naca4_base(code: str, n: int):
+    """Return (x, yc, yt, dyc/dx) for a NACA 4-digit section (closed TE)."""
+    code = str(code).strip()
+    if len(code) != 4 or not code.isdigit():
+        raise ValueError(f"NACA 4-digit code must be 4 digits (e.g. 4412), got '{code}'")
+    m = int(code[0]) / 100.0
+    p = int(code[1]) / 10.0
+    t = int(code[2:]) / 100.0
+    if t <= 0:
+        raise ValueError("NACA thickness (last two digits) must be > 0")
+    if m > 0 and p <= 0:
+        raise ValueError("Cambered NACA section needs a max-camber position digit > 0")
+    x = cosine_x(n)
+    yt = 5 * t * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x ** 2
+                  + 0.2843 * x ** 3 - 0.1036 * x ** 4)
+    yt[-1] = 0.0
+    yc = np.zeros_like(x)
+    dyc = np.zeros_like(x)
+    if m > 0:
+        a = x < p
+        b = ~a
+        yc[a] = m / p ** 2 * (2 * p * x[a] - x[a] ** 2)
+        dyc[a] = 2 * m / p ** 2 * (p - x[a])
+        yc[b] = m / (1 - p) ** 2 * ((1 - 2 * p) + 2 * p * x[b] - x[b] ** 2)
+        dyc[b] = 2 * m / (1 - p) ** 2 * (p - x[b])
+    return x, yc, yt, dyc
+
+
+def naca5_base(code: str, n: int):
+    """NACA 5-digit LPQXX (standard Q=0 and reflex Q=1 camber lines, closed TE)."""
+    code = str(code).strip()
+    if len(code) != 5 or not code.isdigit():
+        raise ValueError(f"NACA 5-digit code must be 5 digits (e.g. 23012), got '{code}'")
+    L, P, Q, t = int(code[0]), int(code[1]), int(code[2]), int(code[3:]) / 100.0
+    if t <= 0:
+        raise ValueError("NACA thickness (last two digits) must be > 0")
+    cl_scale = (0.15 * L) / 0.3
+    x = cosine_x(n)
+    yt = 5 * t * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x ** 2
+                  + 0.2843 * x ** 3 - 0.1036 * x ** 4)
+    yt[-1] = 0.0
+    yc = np.zeros_like(x)
+    dyc = np.zeros_like(x)
+    if Q == 0:
+        tab = {1: (0.0580, 361.400), 2: (0.1260, 51.640), 3: (0.2025, 15.957),
+               4: (0.2900, 6.643), 5: (0.3910, 3.230)}
+        if P not in tab:
+            raise ValueError("NACA 5-digit: 2nd digit (camber position) must be 1-5 for standard sections")
+        r, k1 = tab[P]
+        k1 *= cl_scale
+        a = x < r
+        b = ~a
+        yc[a] = k1 / 6 * (x[a] ** 3 - 3 * r * x[a] ** 2 + r ** 2 * (3 - r) * x[a])
+        dyc[a] = k1 / 6 * (3 * x[a] ** 2 - 6 * r * x[a] + r ** 2 * (3 - r))
+        yc[b] = k1 * r ** 3 / 6 * (1 - x[b])
+        dyc[b] = -k1 * r ** 3 / 6
+    elif Q == 1:
+        tab = {2: (0.1300, 51.990, 0.000764), 3: (0.2170, 15.793, 0.00677),
+               4: (0.3180, 6.520, 0.0303), 5: (0.4410, 3.191, 0.1355)}
+        if P not in tab:
+            raise ValueError("NACA 5-digit reflex: 2nd digit must be 2-5")
+        r, k1, k21 = tab[P]
+        k1 *= cl_scale
+        a = x < r
+        b = ~a
+        yc[a] = k1 / 6 * ((x[a] - r) ** 3 - k21 * (1 - r) ** 3 * x[a] - r ** 3 * x[a] + r ** 3)
+        dyc[a] = k1 / 6 * (3 * (x[a] - r) ** 2 - k21 * (1 - r) ** 3 - r ** 3)
+        yc[b] = k1 / 6 * (k21 * (x[b] - r) ** 3 - k21 * (1 - r) ** 3 * x[b] - r ** 3 * x[b] + r ** 3)
+        dyc[b] = k1 / 6 * (3 * k21 * (x[b] - r) ** 2 - k21 * (1 - r) ** 3 - r ** 3)
+    else:
+        raise ValueError("NACA 5-digit: 3rd digit must be 0 (standard) or 1 (reflex)")
+    return x, yc, yt, dyc
+
+
+def _conformal_loop(mu_x, mu_y, te_angle_deg, m=1500):
+    """Joukowski (te_angle = 0) or Karman-Trefftz loop. Circle through z = 1, centre (-mu_x, mu_y)."""
+    R = math.hypot(1 + mu_x, mu_y)
+    beta = math.atan2(-mu_y, 1 + mu_x)
+    th = beta + np.linspace(0, 2 * np.pi, m, endpoint=False)
+    z = complex(-mu_x, mu_y) + R * np.exp(1j * th)
+    if te_angle_deg <= 1e-6:
+        zeta = z + 1.0 / z
+    else:
+        nn = 2.0 - math.radians(te_angle_deg) / math.pi
+        zp, zm = (z + 1) ** nn, (z - 1) ** nn
+        zeta = nn * (zp + zm) / (zp - zm)
+    return np.column_stack([zeta.real, zeta.imag])
+
+
+def conformal_base(thickness_pct, camber_pct, te_angle_deg, n):
+    """Joukowski / Karman-Trefftz section matched to the requested thickness and camber (% chord)."""
+    t_t, f_t = float(thickness_pct) / 100.0, float(camber_pct) / 100.0
+    if not 0.01 <= t_t <= 0.40:
+        raise ValueError("Thickness must be between 1 and 40 % chord")
+    if not -0.15 <= f_t <= 0.15:
+        raise ValueError("Camber must be between -15 and 15 % chord")
+    if not 0.0 <= te_angle_deg <= 40.0:
+        raise ValueError("Karman-Trefftz trailing-edge angle must be between 0 and 40 deg")
+    mu_x, mu_y = t_t / 1.299, 2.0 * f_t
+    base = None
+    for _ in range(12):
+        pts = _conformal_loop(mu_x, mu_y, te_angle_deg)
+        i = int(np.argmin(pts[:, 0]))
+        upper, lower = pts[: i + 1][::-1], np.vstack([pts[i:], pts[:1]])
+        base = dat_base(upper, lower, n)
+        t_m = float(2 * base[2].max())
+        f_m = float(base[1][np.argmax(np.abs(base[1]))]) if f_t != 0 else 0.0
+        ok_t = abs(t_m - t_t) < 2e-4
+        ok_f = abs(f_m - f_t) < 2e-4
+        if ok_t and ok_f:
+            break
+        mu_x *= t_t / max(t_m, 1e-6)
+        if f_t != 0 and abs(f_m) > 1e-9:
+            mu_y *= f_t / f_m
+    return base
+
+
+def parse_dat(text: str):
+    """Parse Selig or Lednicer airfoil .dat text -> (upper, lower) arrays LE->TE."""
+    pts = []
+    for line in text.splitlines():
+        parts = line.replace(",", " ").split()
+        if len(parts) < 2:
+            continue
+        try:
+            a, b = float(parts[0]), float(parts[1])
+        except ValueError:
+            continue
+        pts.append((a, b))
+    if len(pts) < 6:
+        raise ValueError("Could not find enough coordinate pairs in the .dat file")
+    pts = np.array(pts, float)
+    if pts[0, 0] > 1.5 and pts[0, 1] > 1.5:          # Lednicer: counts on first line
+        nu, nl = int(round(pts[0, 0])), int(round(pts[0, 1]))
+        body = pts[1:]
+        upper, lower = body[:nu], body[nu:nu + nl]
+    else:                                            # Selig: TE -> upper -> LE -> lower -> TE
+        i = int(np.argmin(pts[:, 0]))
+        upper, lower = pts[: i + 1][::-1], pts[i:]
+    if len(upper) < 3 or len(lower) < 3:
+        raise ValueError("Airfoil surfaces have too few points")
+    return upper, lower
+
+
+def dat_base(upper, lower, n: int):
+    """Normalise imported coordinates and resample to cosine spacing."""
+    up = np.asarray(upper, float)
+    lo = np.asarray(lower, float)
+    allp = np.vstack([up, lo])
+    le = allp[np.argmin(allp[:, 0])]
+    te = 0.5 * (up[-1] + lo[-1])
+    vec = te - le
+    chord = float(np.hypot(*vec))
+    if chord <= 0:
+        raise ValueError("Degenerate airfoil chord")
+    ang = math.atan2(vec[1], vec[0])
+    c, s = math.cos(-ang), math.sin(-ang)
+
+    def norm(p):
+        q = p - le
+        return np.column_stack([(q[:, 0] * c - q[:, 1] * s) / chord,
+                                (q[:, 0] * s + q[:, 1] * c) / chord])
+
+    up, lo = norm(up), norm(lo)
+    if up[:, 1].mean() < lo[:, 1].mean():
+        up, lo = lo, up
+    x = cosine_x(n)
+
+    def resample(p):
+        p = p[np.argsort(p[:, 0], kind="stable")]
+        xs, idx = np.unique(p[:, 0], return_index=True)
+        return np.interp(x, xs, p[idx, 1])
+
+    zu, zl = resample(up), resample(lo)
+    yc = 0.5 * (zu + zl)
+    yt = np.maximum(0.5 * (zu - zl), 0.0)
+    return x, yc, yt, np.zeros_like(x)
+
+
+def unit_loop(base, camber_scale=1.0, thickness_scale=1.0, te_tc=0.0):
+    """Closed-ish loop in chord units, order: upper TE -> LE -> lower TE (Selig)."""
+    x, yc, yt, dyc = base
+    yc2 = yc * camber_scale
+    th = np.arctan(dyc * camber_scale)
+    yt2 = yt * thickness_scale + 0.5 * te_tc * x
+    xu = x - yt2 * np.sin(th)
+    zu = yc2 + yt2 * np.cos(th)
+    xl = x + yt2 * np.sin(th)
+    zl = yc2 - yt2 * np.cos(th)
+    X = np.concatenate([xu[::-1], xl[1:]])
+    Z = np.concatenate([zu[::-1], zl[1:]])
+    return X, Z
+
+
+# --------------------------------------------------------------------------
+# Small numeric helpers
+# --------------------------------------------------------------------------
+def natural_cubic(xk, yk, xq):
+    xk = np.asarray(xk, float)
+    yk = np.asarray(yk, float)
+    xq = np.asarray(xq, float)
+    n = len(xk)
+    if n < 3:
+        return np.interp(xq, xk, yk)
+    h = np.diff(xk)
+    A = np.zeros((n, n))
+    r = np.zeros(n)
+    A[0, 0] = A[-1, -1] = 1.0
+    for i in range(1, n - 1):
+        A[i, i - 1] = h[i - 1]
+        A[i, i] = 2 * (h[i - 1] + h[i])
+        A[i, i + 1] = h[i]
+        r[i] = 3 * ((yk[i + 1] - yk[i]) / h[i] - (yk[i] - yk[i - 1]) / h[i - 1])
+    c = np.linalg.solve(A, r)
+    b = np.diff(yk) / h - h * (2 * c[:-1] + c[1:]) / 3
+    d = np.diff(c) / (3 * h)
+    idx = np.clip(np.searchsorted(xk, xq) - 1, 0, n - 2)
+    dx = xq - xk[idx]
+    return yk[idx] + b[idx] * dx + c[idx] * dx ** 2 + d[idx] * dx ** 3
+
+
+def min_dist(A, B):
+    """Minimum distance between two 2-D point sets -> (d, pointA, pointB)."""
+    A = np.asarray(A)
+    B = np.asarray(B)
+    d2 = ((A[:, None, :] - B[None, :, :]) ** 2).sum(-1)
+    i, j = np.unravel_index(int(np.argmin(d2)), d2.shape)
+    return float(math.sqrt(d2[i, j])), A[i], B[j]
+
+
+def loops_intersect(A, B) -> bool:
+    pa, pb = MplPath(A), MplPath(B)
+    return bool(pa.contains_points(B).any() or pb.contains_points(A).any())
+
+
+def fillet_polygon(pts, r, n_arc=10):
+    pts = np.asarray(pts, float)
+    N = len(pts)
+    if r <= 0 or N < 3:
+        return pts.copy()
+    out = []
+    for i in range(N):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[(i + 1) % N]
+        v1, v2 = p0 - p1, p2 - p1
+        l1, l2 = np.linalg.norm(v1), np.linalg.norm(v2)
+        if l1 < 1e-9 or l2 < 1e-9:
+            out.append(p1)
+            continue
+        u1, u2 = v1 / l1, v2 / l2
+        ang = math.acos(float(np.clip(np.dot(u1, u2), -1.0, 1.0)))
+        if ang < 1e-3 or abs(ang - math.pi) < 1e-3:
+            out.append(p1)
+            continue
+        d = min(r / math.tan(ang / 2), 0.45 * l1, 0.45 * l2)
+        rr = d * math.tan(ang / 2)
+        t1, t2 = p1 + u1 * d, p1 + u2 * d
+        bis = (u1 + u2) / np.linalg.norm(u1 + u2)
+        cen = p1 + bis * (rr / math.sin(ang / 2))
+        a1 = math.atan2(t1[1] - cen[1], t1[0] - cen[0])
+        a2 = math.atan2(t2[1] - cen[1], t2[0] - cen[0])
+        da = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
+        for k in range(n_arc + 1):
+            a = a1 + da * k / n_arc
+            out.append(cen + rr * np.array([math.cos(a), math.sin(a)]))
+    return np.array(out)
+
+
+def densify_closed(pts, spacing=4.0):
+    pts = np.asarray(pts, float)
+    out = []
+    N = len(pts)
+    for i in range(N):
+        a, b = pts[i], pts[(i + 1) % N]
+        L = float(np.linalg.norm(b - a))
+        k = max(1, int(math.ceil(L / spacing)))
+        for j in range(k):
+            out.append(a + (b - a) * j / k)
+    return np.array(out)
+
+
+def safe_name(s: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(s).strip())
+    return s.strip("_") or "item"
+
+
+def airfoil_label(e: "ElementDef") -> str:
+    if e.kind.startswith("NACA"):
+        return f"NACA {e.code}"
+    if e.kind == "Joukowski":
+        return f"Joukowski t{e.cm_thickness:g}% f{e.cm_camber:g}%"
+    if e.kind == "Karman-Trefftz":
+        return f"K-T t{e.cm_thickness:g}% f{e.cm_camber:g}% TE{e.kt_te_angle:g}deg"
+    return e.dat_name or "imported .dat"
+
+
+def lerp_section(a: Section, b: Section, t: float) -> Section:
+    return Section(**{f.name: getattr(a, f.name) + (getattr(b, f.name) - getattr(a, f.name)) * t
+                      for f in fields(Section)})
+
+
+# --------------------------------------------------------------------------
+# Wing model
+# --------------------------------------------------------------------------
+class WingModel:
+    def __init__(self):
+        self.settings = Settings()
+        self.elements: list[ElementDef] = []
+        self.stations: list[Station] = []
+        self.endplate = Endplate()
+        self._cache = {}
+        self.load_preset(PRESETS[1])
+
+    # ---------------- basics ----------------
+    def side_sign(self) -> float:
+        return -1.0 if str(self.settings.side).startswith("-") else 1.0
+
+    def stations_sorted(self):
+        return sorted(self.stations, key=lambda s: s.y)
+
+    def mid(self) -> Station:
+        return next(s for s in self.stations if s.role == "mid")
+
+    def end(self) -> Station:
+        return next(s for s in self.stations if s.role == "end")
+
+    def n_elem(self) -> int:
+        return len(self.elements)
+
+    # ---------------- airfoils ----------------
+    def base(self, e: ElementDef):
+        n = max(20, int(self.settings.n_pts))
+        k = e.kind
+        if k in ("NACA 4-digit", "NACA 5-digit"):
+            key = (k, e.code, n)
+        elif k in ("Joukowski", "Karman-Trefftz"):
+            key = (k, round(e.cm_thickness, 4), round(e.cm_camber, 4),
+                   round(e.kt_te_angle, 4) if k == "Karman-Trefftz" else 0.0, n)
+        else:
+            key = ("dat", e.dat_name, json.dumps(e.dat_upper)[:2000], json.dumps(e.dat_lower)[:2000],
+                   len(e.dat_upper), len(e.dat_lower), n)
+        if key not in self._cache:
+            if k == "NACA 4-digit":
+                self._cache[key] = naca4_base(e.code, n)
+            elif k == "NACA 5-digit":
+                self._cache[key] = naca5_base(e.code, n)
+            elif k == "Joukowski":
+                self._cache[key] = conformal_base(e.cm_thickness, e.cm_camber, 0.0, n)
+            elif k == "Karman-Trefftz":
+                self._cache[key] = conformal_base(e.cm_thickness, e.cm_camber, e.kt_te_angle, n)
+            else:
+                if not e.dat_upper:
+                    raise ValueError(f"Element '{e.name}' is set to Imported .dat but no file was loaded")
+                self._cache[key] = dat_base(e.dat_upper, e.dat_lower, n)
+        return self._cache[key]
+
+    def validate_element(self, e: ElementDef):
+        self.base(e)
+
+    def section_loop(self, ei: int, sec: Section):
+        """2-D loop (X, Z) in mm for element ei with section parameters sec."""
+        e = self.elements[ei]
+        c = max(float(sec.chord), 1e-3)
+        te_tc = max(float(e.te_thickness), 0.0) / c
+        X, Z = unit_loop(self.base(e), sec.camber_scale, sec.thickness_scale, te_tc)
+        if e.inverted:
+            Z = -Z
+        a = math.radians(sec.angle)
+        ca, sa = math.cos(a), math.sin(a)
+        Xw = sec.x_le + c * (X * ca - Z * sa)
+        Zw = sec.z_le + c * (X * sa + Z * ca)
+        return Xw, Zw
+
+    @staticmethod
+    def chord_point(sec: Section, frac: float):
+        a = math.radians(sec.angle)
+        return (sec.x_le + frac * sec.chord * math.cos(a),
+                sec.z_le + frac * sec.chord * math.sin(a))
+
+    @staticmethod
+    def set_chord_angle(sec: Section, chord: float, angle: float, pivot_frac: float):
+        px, pz = WingModel.chord_point(sec, pivot_frac)
+        sec.chord = max(1.0, float(chord))
+        sec.angle = float(angle)
+        a = math.radians(sec.angle)
+        sec.x_le = px - pivot_frac * sec.chord * math.cos(a)
+        sec.z_le = pz - pivot_frac * sec.chord * math.sin(a)
+
+    # ---------------- interpolation ----------------
+    def section_at(self, ei: int, y: float, smooth: bool = False) -> Section:
+        st = self.stations_sorted()
+        ys = np.array([s.y for s in st])
+        if smooth and len(st) >= 3:
+            vals = {}
+            for f in fields(Section):
+                vk = [getattr(s.sections[ei], f.name) for s in st]
+                vals[f.name] = float(natural_cubic(ys, vk, np.array([np.clip(y, ys[0], ys[-1])]))[0])
+            return Section(**vals)
+        if y <= ys[0]:
+            return copy.deepcopy(st[0].sections[ei])
+        if y >= ys[-1]:
+            return copy.deepcopy(st[-1].sections[ei])
+        for a, b in zip(st, st[1:]):
+            if a.y <= y <= b.y:
+                t = (y - a.y) / (b.y - a.y) if b.y > a.y else 0.0
+                return lerp_section(a.sections[ei], b.sections[ei], t)
+        return copy.deepcopy(st[-1].sections[ei])
+
+    # ---------------- presets ----------------
+    def load_preset(self, name: str):
+        n = {PRESETS[0]: 1, PRESETS[1]: 2, PRESETS[2]: 3, PRESETS[3]: 4}.get(name, 2)
+        specs = {
+            1: [("Main", "4412", 300, 3.0)],
+            2: [("Main", "4412", 260, 2.0), ("Flap1", "6409", 140, 18.0)],
+            3: [("Main", "4412", 240, 1.0), ("Flap1", "6409", 130, 14.0), ("Flap2", "6409", 100, 28.0)],
+            4: [("Main", "4412", 230, 1.0), ("Flap1", "6409", 120, 12.0),
+                ("Flap2", "6409", 95, 24.0), ("Flap3", "6409", 75, 36.0)],
+        }[n]
+        self.elements = [ElementDef(name=nm, code=code) for nm, code, _, _ in specs]
+        self._cache.clear()
+        mid = Station(name="Midplane", y=0.0, role="mid", sections=[])
+        for i, (_, _, ch, ang) in enumerate(specs):
+            mid.sections.append(Section(chord=ch, angle=ang, x_le=0.0, z_le=135.0))
+        self.stations = [mid]
+        for i in range(1, n):
+            self._place_after(i, mid, gap=12.0, overlap=15.0)
+        end = Station(name="Endplate", y=650.0, role="end", sections=copy.deepcopy(mid.sections))
+        self.stations.append(end)
+        self.endplate = Endplate()
+        self.autofit_endplate()
+
+    # ---------------- element placement ----------------
+    def _place_after(self, ei: int, st: Station, gap=12.0, overlap=15.0):
+        prev, cur = st.sections[ei - 1], st.sections[ei]
+        tx, tz = self.chord_point(prev, 1.0)
+        cur.x_le = tx - overlap
+        cur.z_le = tz + gap
+        A = np.column_stack(self.section_loop(ei - 1, prev))
+        for _ in range(12):
+            B = np.column_stack(self.section_loop(ei, cur))
+            d, _, _ = min_dist(A, B)
+            if loops_intersect(A, B):
+                d = -d
+            err = gap - d
+            if abs(err) < 0.02:
+                break
+            cur.z_le += err
+
+    def place_element(self, ei: int, st: Station, gap: float, overlap: float):
+        if ei <= 0:
+            raise ValueError("The first element has nothing in front of it to be placed behind")
+        self._place_after(ei, st, gap, overlap)
+
+    def add_element(self, name=None):
+        last = self.n_elem() - 1
+        e = ElementDef(name=name or f"Flap{self.n_elem()}", code="6409")
+        self.elements.append(e)
+        for st in self.stations:
+            p = st.sections[last]
+            st.sections.append(Section(chord=max(40.0, p.chord * 0.7), angle=p.angle + 12.0,
+                                       x_le=p.x_le, z_le=p.z_le))
+            self._place_after(last + 1, st, 12.0, 15.0)
+
+    def remove_element(self, ei: int):
+        if self.n_elem() <= 1:
+            raise ValueError("The wing needs at least one element")
+        del self.elements[ei]
+        for st in self.stations:
+            del st.sections[ei]
+
+    # ---------------- stations ----------------
+    def _check_y(self, y, ignore=None, role="inter"):
+        mid, end = self.mid(), self.end()
+        for s in self.stations:
+            if s is not ignore and abs(s.y - y) < 0.5:
+                raise ValueError(f"A plane already exists at Y = {s.y:.1f} mm")
+        if role == "inter" and not (mid.y < y < end.y):
+            raise ValueError(f"Intermediate planes must lie between the midplane ({mid.y:.1f}) "
+                             f"and the endplate plane ({end.y:.1f})")
+        if role == "mid" and any(s.y <= y for s in self.stations if s is not ignore):
+            raise ValueError("The midplane must stay inboard of every other plane")
+        if role == "end" and any(s.y >= y for s in self.stations if s is not ignore):
+            raise ValueError("The endplate plane must stay outboard of every other plane")
+        if y < 0:
+            raise ValueError("Y is measured from the car centreline and must be >= 0")
+
+    def add_station(self, y: float, name: str | None = None, copy_from: Station | None = None):
+        self._check_y(y)
+        if copy_from is not None:
+            secs = copy.deepcopy(copy_from.sections)
+        else:
+            secs = [self.section_at(ei, y) for ei in range(self.n_elem())]
+        st = Station(name=name or f"Plane_Y{int(round(y))}", y=float(y), role="inter", sections=secs)
+        self.stations.append(st)
+        return st
+
+    def set_station_y(self, st: Station, y: float):
+        self._check_y(y, ignore=st, role=st.role)
+        st.y = float(y)
+
+    def delete_station(self, st: Station):
+        if st.role != "inter":
+            raise ValueError("The midplane and endplate planes cannot be deleted")
+        self.stations.remove(st)
+
+    def reinterpolate_intermediates(self):
+        mid, end = self.mid(), self.end()
+        span = end.y - mid.y
+        for st in self.stations:
+            if st.role == "inter":
+                t = (st.y - mid.y) / span if span > 0 else 0
+                st.sections = [lerp_section(mid.sections[i], end.sections[i], t) for i in range(self.n_elem())]
+
+    def offset_midplane(self, dx=0.0, dz=0.0, dangle=0.0, dy=0.0, pivot_frac=0.0):
+        mid = self.mid()
+        if dy:
+            self.set_station_y(mid, mid.y + dy)
+        for sec in mid.sections:
+            sec.x_le += dx
+            sec.z_le += dz
+            if dangle:
+                self.set_chord_angle(sec, sec.chord, sec.angle + dangle, pivot_frac)
+
+    def apply_planform(self, eis, sweep=0.0, dihedral=0.0, taper=1.0, twist=0.0):
+        mid, end = self.mid(), self.end()
+        span = end.y - mid.y
+        for ei in eis:
+            m = mid.sections[ei]
+            e = end.sections[ei]
+            e.x_le = m.x_le + span * math.tan(math.radians(sweep))
+            e.z_le = m.z_le + span * math.tan(math.radians(dihedral))
+            e.chord = m.chord * taper
+            e.angle = m.angle + twist
+            e.camber_scale, e.thickness_scale = m.camber_scale, m.thickness_scale
+        self.reinterpolate_intermediates()
+
+    # ---------------- ride height ----------------
+    def lowest_element_z(self, st: Station | None = None):
+        sts = [st] if st else self.stations
+        return min(float(self.section_loop(ei, s.sections[ei])[1].min())
+                   for s in sts for ei in range(self.n_elem()))
+
+    def set_ride_height(self, rh: float):
+        ref = self.endplate.z_bottom if self.endplate.enabled else self.lowest_element_z()
+        dz = rh - ref
+        for st in self.stations:
+            for sec in st.sections:
+                sec.z_le += dz
+        ep = self.endplate
+        ep.z_bottom += dz
+        ep.z_top += dz
+        ep.custom_pts = [[p[0], p[1] + dz] for p in ep.custom_pts]
+        return dz
+
+    # ---------------- endplate ----------------
+    def autofit_endplate(self):
+        ep = self.endplate
+        end = self.end()
+        xs, zs = [], []
+        for ei in range(self.n_elem()):
+            X, Z = self.section_loop(ei, end.sections[ei])
+            xs.append(X)
+            zs.append(Z)
+        xs = np.concatenate(xs)
+        zs = np.concatenate(zs)
+        h = max(zs.max() + ep.margin_top - ep.z_bottom, 20.0)
+        raked = ep.shape in ("Raked", "Custom")
+        tf = math.tan(math.radians(ep.front_rake)) if raked else 0.0
+        tr = math.tan(math.radians(ep.rear_rake)) if raked else 0.0
+        # raked edges: the edge sits at x_front + (z - z_bottom) * tan(rake), keep every profile point clear
+        ep.x_front = float((xs - (zs - ep.z_bottom) * tf).min() - ep.margin_front)
+        ep.x_rear = float((xs - (zs - ep.z_bottom) * tr).max() + ep.margin_rear)
+        ep.z_top = float(ep.z_bottom + h)
+        if ep.shape == "Custom":
+            ep.shape = "Raked"
+            ep.custom_pts = []
+
+    def endplate_vertices(self):
+        ep = self.endplate
+        if ep.shape == "Custom" and len(ep.custom_pts) >= 3:
+            return np.array(ep.custom_pts, float)
+        h = ep.z_top - ep.z_bottom
+        fr = math.radians(ep.front_rake) if ep.shape == "Raked" else 0.0
+        rr = math.radians(ep.rear_rake) if ep.shape == "Raked" else 0.0
+        return np.array([[ep.x_front, ep.z_bottom],
+                         [ep.x_rear, ep.z_bottom],
+                         [ep.x_rear + h * math.tan(rr), ep.z_top],
+                         [ep.x_front + h * math.tan(fr), ep.z_top]], float)
+
+    def to_custom_endplate(self):
+        self.endplate.custom_pts = self.endplate_vertices().tolist()
+        self.endplate.shape = "Custom"
+
+    def endplate_outline(self, spacing=4.0):
+        v = self.endplate_vertices()
+        f = fillet_polygon(v, self.endplate.corner_r)
+        return densify_closed(f, spacing)
+
+    def endplate_faces_y(self):
+        ep = self.endplate
+        y_in = self.end().y + ep.y_gap
+        return y_in, y_in + ep.thickness
+
+    def footplate_outline(self, spacing=4.0):
+        """Footplate outline in (x, y_unsigned) coordinates."""
+        ep = self.endplate
+        v = self.endplate_vertices()
+        y_in, y_out = self.endplate_faces_y()
+        x0 = v[:, 0].min() + ep.fp_inset_front
+        x1 = v[:, 0].max() - ep.fp_inset_rear
+        y0 = max(0.0, y_in - ep.fp_inboard)
+        y1 = y_out + ep.fp_outboard
+        rect = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+        r = min(ep.corner_r, 0.45 * (y1 - y0), 0.45 * (x1 - x0))
+        return densify_closed(fillet_polygon(rect, r), spacing)
+
+    # ---------------- paths ----------------
+    def path_fraction(self) -> float:
+        s = self.settings
+        m = {"Leading edge (0%)": 0.0, "Quarter chord (25%)": 0.25,
+             "Mid chord (50%)": 0.5, "Trailing edge (100%)": 1.0}
+        if s.path_ref in m:
+            return m[s.path_ref]
+        return float(s.path_custom_pct) / 100.0
+
+    def curve_points(self, ei: int, frac: float, straight=None, densify=None):
+        """Spanwise curve through the chord point 'frac' of element ei -> N x 3 (x, y_unsigned, z)."""
+        s = self.settings
+        if straight is None:
+            straight = s.path_type.startswith("Straight")
+        if densify is None:
+            densify = int(s.path_densify)
+        sts = [self.mid(), self.end()] if straight else self.stations_sorted()
+        P = np.array([[*self.chord_point(st.sections[ei], frac), st.y] for st in sts])  # x, z, y
+        pts = np.column_stack([P[:, 0], P[:, 2], P[:, 1]])
+        if densify and densify > len(pts):
+            yq = np.linspace(pts[0, 1], pts[-1, 1], densify)
+            if len(pts) >= 3:
+                xq = natural_cubic(pts[:, 1], pts[:, 0], yq)
+                zq = natural_cubic(pts[:, 1], pts[:, 2], yq)
+            else:
+                xq = np.interp(yq, pts[:, 1], pts[:, 0])
+                zq = np.interp(yq, pts[:, 1], pts[:, 2])
+            pts = np.column_stack([xq, yq, zq])
+        return pts
+
+    # ---------------- checks ----------------
+    def report(self, st: Station):
+        lines = []
+        loops = [np.column_stack(self.section_loop(ei, st.sections[ei])) for ei in range(self.n_elem())]
+        for ei in range(self.n_elem()):
+            sec = st.sections[ei]
+            tx, tz = self.chord_point(sec, 1.0)
+            lines.append(f"{self.elements[ei].name}: c={sec.chord:.1f}  a={sec.angle:.2f} deg  "
+                         f"LE=({sec.x_le:.1f}, {sec.z_le:.1f})  TE=({tx:.1f}, {tz:.1f})")
+        for ei in range(1, self.n_elem()):
+            d, _, _ = min_dist(loops[ei - 1], loops[ei])
+            inter = loops_intersect(loops[ei - 1], loops[ei])
+            tx, _ = self.chord_point(st.sections[ei - 1], 1.0)
+            ov = tx - st.sections[ei].x_le
+            msg = f"Gap {self.elements[ei-1].name}->{self.elements[ei].name}: "
+            msg += "INTERSECTING!" if inter else f"{d:.2f} mm"
+            msg += f"   overlap {ov:.1f} mm"
+            lines.append(msg)
+        lo = min(float(l[:, 1].min()) for l in loops)
+        lines.append(f"Lowest element point on this plane: Z = {lo:.1f} mm")
+        lo_all = self.lowest_element_z()
+        mc = self.settings.min_clearance
+        lines.append(f"Lowest element point (all planes): Z = {lo_all:.1f} mm"
+                     + ("" if lo_all >= mc else f"   ** BELOW {mc:.0f} mm MIN CLEARANCE **"))
+        if self.endplate.enabled:
+            zb = float(self.endplate_vertices()[:, 1].min())
+            lines.append(f"Endplate bottom (ride height ref): Z = {zb:.1f} mm"
+                         + ("" if zb >= mc else f"   ** BELOW {mc:.0f} mm **"))
+        return lines
+
+    # ---------------- serialisation ----------------
+    def to_dict(self):
+        return {
+            "app": "FrontWingDesigner", "version": VERSION,
+            "settings": asdict(self.settings),
+            "elements": [asdict(e) for e in self.elements],
+            "stations": [{"name": s.name, "y": s.y, "role": s.role,
+                          "sections": [asdict(x) for x in s.sections]} for s in self.stations],
+            "endplate": asdict(self.endplate),
+        }
+
+    def from_dict(self, d):
+        settings = _dc_from_dict(Settings, d.get("settings"))
+        elements = [_dc_from_dict(ElementDef, e) for e in d.get("elements", [])]
+        stations = []
+        for s in d.get("stations", []):
+            stations.append(Station(name=s.get("name", "Plane"), y=float(s.get("y", 0)),
+                                    role=s.get("role", "inter"),
+                                    sections=[_dc_from_dict(Section, x) for x in s.get("sections", [])]))
+        if not elements or not stations:
+            raise ValueError("Project file has no elements or planes")
+        if sum(s.role == "mid" for s in stations) != 1 or sum(s.role == "end" for s in stations) != 1:
+            raise ValueError("Project file must contain exactly one midplane and one endplate plane")
+        if any(len(s.sections) != len(elements) for s in stations):
+            raise ValueError("Every plane must have one section per element")
+        self.settings, self.elements, self.stations = settings, elements, stations
+        self.endplate = _dc_from_dict(Endplate, d.get("endplate"))
+        self._cache.clear()
+
+    def save(self, path):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    def load(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            self.from_dict(json.load(f))
+
+    # ---------------- export ----------------
+    def export(self, folder: str, opts: dict | None = None):
+        o = {"profiles": True, "endplate": True, "footplate": True, "paths": True,
+             "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True}
+        o.update(opts or {})
+        s = self.settings
+        sign = self.side_sign()
+        scale = 0.001 if s.units == "m" else 1.0
+        dec = int(s.decimals)
+        delim = {"Tab": "\t", "Space": " ", "Comma": ","}.get(s.delimiter, "\t")
+        root = os.path.join(folder, safe_name(s.wing_name))
+        written = []
+
+        def write(rel, pts3, close=False):
+            pts3 = np.asarray(pts3, float)
+            if close and len(pts3) and np.linalg.norm(pts3[0] - pts3[-1]) > 1e-9:
+                pts3 = np.vstack([pts3, pts3[:1]])
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\r\n") as f:
+                for x, y, z in pts3:
+                    X = (x + s.off_x) * scale
+                    Y = (sign * y + s.off_y) * scale + 0.0   # avoid "-0.0000"
+                    Z = (z + s.off_z) * scale
+                    f.write(f"{X:.{dec}f}{delim}{Y:.{dec}f}{delim}{Z:.{dec}f}\n")
+            written.append(path)
+
+        sts = self.stations_sorted()
+        if o["profiles"]:
+            for si, st in enumerate(sts):
+                for ei, e in enumerate(self.elements):
+                    X, Z = self.section_loop(ei, st.sections[ei])
+                    pts = np.column_stack([X, np.full_like(X, st.y), Z])
+                    sharp = np.hypot(X[0] - X[-1], Z[0] - Z[-1]) < 1e-6
+                    if sharp:
+                        pts = pts[:-1]
+                    write(os.path.join("profiles", f"P{si:02d}_{safe_name(st.name)}_E{ei+1}_{safe_name(e.name)}.txt"),
+                          pts, close=sharp or s.close_blunt_te)
+        if self.endplate.enabled:
+            if o["endplate"]:
+                ol = self.endplate_outline()
+                y_in, y_out = self.endplate_faces_y()
+                for tag, yy in (("inner_face", y_in), ("outer_face", y_out)):
+                    write(os.path.join("endplate", f"Endplate_{tag}.txt"),
+                          np.column_stack([ol[:, 0], np.full(len(ol), yy), ol[:, 1]]), close=True)
+                v = self.endplate_vertices()
+                write(os.path.join("endplate", "Endplate_corner_vertices_inner.txt"),
+                      np.column_stack([v[:, 0], np.full(len(v), y_in), v[:, 1]]), close=True)
+            if o["footplate"] and self.endplate.footplate:
+                fo = self.footplate_outline()
+                zb = float(self.endplate_vertices()[:, 1].min())
+                write(os.path.join("endplate", "Footplate_bottom.txt"),
+                      np.column_stack([fo[:, 0], fo[:, 1], np.full(len(fo), zb)]), close=True)
+                write(os.path.join("endplate", "Footplate_top.txt"),
+                      np.column_stack([fo[:, 0], fo[:, 1], np.full(len(fo), zb + self.endplate.fp_thickness)]),
+                      close=True)
+        if o["paths"]:
+            frac = self.path_fraction()
+            for ei, e in enumerate(self.elements):
+                write(os.path.join("paths", f"Path_E{ei+1}_{safe_name(e.name)}_{int(round(frac*100))}pc.txt"),
+                      self.curve_points(ei, frac))
+                if o["guides"]:
+                    write(os.path.join("paths", f"Guide_E{ei+1}_{safe_name(e.name)}_LE.txt"),
+                          self.curve_points(ei, 0.0))
+                    write(os.path.join("paths", f"Guide_E{ei+1}_{safe_name(e.name)}_TE.txt"),
+                          self.curve_points(ei, 1.0))
+        if o["json"]:
+            p = os.path.join(root, f"{safe_name(s.wing_name)}.fwd.json")
+            os.makedirs(root, exist_ok=True)
+            self.save(p)
+            written.append(p)
+        if o["csv"]:
+            p = os.path.join(root, "section_table.csv")
+            os.makedirs(root, exist_ok=True)
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write("plane,Y_mm,element,airfoil,inverted,chord_mm,angle_deg,x_LE_mm,z_LE_mm,"
+                        "x_TE_mm,z_TE_mm,camber_scale,thickness_scale\n")
+                for st in sts:
+                    for ei, e in enumerate(self.elements):
+                        c = st.sections[ei]
+                        tx, tz = self.chord_point(c, 1.0)
+                        foil = airfoil_label(e)
+                        f.write(f"{st.name},{sign*st.y:.2f},{e.name},{foil},{e.inverted},{c.chord:.2f},"
+                                f"{c.angle:.3f},{c.x_le:.2f},{c.z_le:.2f},{tx:.2f},{tz:.2f},"
+                                f"{c.camber_scale:.3f},{c.thickness_scale:.3f}\n")
+            written.append(p)
+        if o["readme"]:
+            p = os.path.join(root, "README_SolidWorks_import.txt")
+            os.makedirs(root, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(solidworks_guide(self))
+            written.append(p)
+        return root, written
+
+
+def solidworks_guide(model: WingModel | None = None) -> str:
+    units = model.settings.units if model else "mm"
+    side = model.settings.side if model else "-Y (left)"
+    return f"""FRONT WING DESIGNER - SOLIDWORKS IMPORT GUIDE
+=============================================
+
+Coordinates: X rearward, Y lateral (car centreline Y = 0), Z up (ground Z = 0).
+Exported units: {units}.  Side exported: {side}.
+Every .txt file holds one curve: X Y Z per line, ready for
+Insert > Curve > Curve Through XYZ Points.
+
+FOLDERS
+  profiles/  one closed (or blunt-TE open) aerofoil loop per element per plane
+             P00_... is the midplane, the highest number is the profile next to the endplate
+  paths/     Path_E#   = sweep path through the chosen chord point (e.g. 25%)
+             Guide_E#_LE / _TE = leading / trailing edge guide curves
+  endplate/  Endplate inner/outer face outlines, corner vertices, footplate outlines
+  section_table.csv   every plane / element parameter
+  *.fwd.json          the project - reopen it in Front Wing Designer to keep editing
+
+1) SET UP THE PART
+   New Part, then Tools > Options > Document Properties > Units = MMGS
+   (must match the exported units or the wing comes in 1000x off).
+
+2) IMPORT CURVES
+   Insert > Curve > Curve Through XYZ Points > Browse.
+   Change the file-type filter to *.txt, pick a file, click OK.
+   Repeat for every profile, path and guide you want.
+   The curves arrive already positioned in 3-D at the right Y.
+
+3) TURN A PROFILE CURVE INTO A SKETCH
+   Profile planes are normal to Y, so they are parallel to the XZ plane
+   (SolidWorks' Top Plane when the car is modelled Z-up).
+   Reference Geometry > Plane, parallel to Top Plane, through a point of the curve
+   (or offset by the plane's Y).  Sketch on it > Convert Entities > pick the curve.
+   Blunt trailing edge (default): the loop is open at the TE - draw one short Line
+   between the two TE end points to close it.
+
+4a) SWEEP (one element at a time)
+   Profile = the midplane sketch of that element
+   Path    = Path_E#_..pc curve
+   Guide curves = Guide_E#_LE and Guide_E#_TE  (lets chord, twist, sweep and
+   dihedral change along the span exactly as designed).
+   Options: Profile orientation "Follow path", Profile twist "Follow path and
+   1st guide curve" (or "Minimum twist").  Untick "Merge result" for multibody.
+
+4b) LOFT (often cleaner when you have several intermediate planes)
+   Insert > Boss/Base > Loft, profiles = sketches of P00 ... Pnn in order,
+   Guide curves = Guide_E#_LE and Guide_E#_TE.  Untick Merge result.
+
+5) ENDPLATE / FOOTPLATE
+   Import Endplate_inner_face.txt, sketch on a plane through it (parallel to Top
+   Plane), Convert Entities, Extruded Boss outboard by the endplate thickness.
+   Endplate_corner_vertices_inner.txt gives the exact corner points if you prefer
+   to sketch the outline with lines + sketch fillets.
+   Footplate: sketch Footplate_bottom.txt on a plane parallel to the XY plane at
+   the ride height, extrude up by the footplate thickness.
+
+6) OTHER SIDE
+   Mirror the bodies about the car centre plane (Y = 0, the XZ plane).
+
+7) EXPORT TO STAR-CCM+
+   Keep elements as separate bodies if you want separate force reports per
+   element; save as Parasolid (.x_t) or STEP.
+"""

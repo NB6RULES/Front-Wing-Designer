@@ -1,0 +1,33 @@
+"""Headless smoke test run by CI before building the EXE."""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import wing_core as w  # noqa: E402
+
+m = w.WingModel()
+for p in w.PRESETS:
+    m.load_preset(p)
+    assert len(m.report(m.mid())) > 0
+
+params = {"NACA 4-digit": {"code": "6412"}, "NACA 5-digit": {"code": "23012"},
+          "Joukowski": {"cm_thickness": 12, "cm_camber": 4},
+          "Karman-Trefftz": {"cm_thickness": 11, "cm_camber": 5, "kt_te_angle": 12}}
+for kind, kw in params.items():
+    e = m.elements[0]
+    e.kind = kind
+    for k, v in kw.items():
+        setattr(e, k, v)
+    m._cache.clear()
+    X, Z = m.section_loop(0, m.mid().sections[0])
+    assert len(X) > 50, kind
+    print(f"{kind:16s} -> {w.airfoil_label(e)}  ({len(X)} pts)")
+
+m.add_station(300.0)
+m.apply_planform(range(m.n_elem()), sweep=5, dihedral=-2, taper=0.9, twist=-2)
+m.endplate.footplate = True
+with tempfile.TemporaryDirectory() as d:
+    root, files = m.export(d)
+    print(len(files), "files exported OK")
+    assert any("Path_E1" in f for f in files)

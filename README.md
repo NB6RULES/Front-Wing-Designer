@@ -1,0 +1,71 @@
+# Front Wing Designer
+
+<p align="center">
+  <a href="https://github.com/NB6RULES/Front-Wing-Designer/releases/latest/download/FrontWingDesigner.exe">
+    <img src="https://img.shields.io/badge/Download-FrontWingDesigner.exe-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download FrontWingDesigner.exe">
+  </a>
+  <br>
+  <a href="https://github.com/NB6RULES/Front-Wing-Designer/releases/latest"><img src="https://img.shields.io/github/v/release/NB6RULES/Front-Wing-Designer?label=latest&style=flat-square" alt="latest release"></a>
+  <a href="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml"><img src="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml/badge.svg" alt="build"></a>
+</p>
+
+A desktop tool for designing a **multi-element motorsport front wing** and exporting point clouds for SolidWorks
+(**Insert > Curve > Curve Through XYZ Points**). You can design the profiles, endplate and sweep paths, check them in 2D and 3D, and export
+everything you need to sweep or loft the wing.
+
+> Windows: click the green button and run the `.exe`; nothing needs installing. SmartScreen may warn because the EXE is
+> unsigned (*More info > Run anyway*). A new EXE is built automatically by GitHub Actions on every push to `main`.
+
+![Side profile editor](docs/side_profile.png)
+![3D view](docs/view_3d.png)
+
+## Features
+- **Wing type presets:** 1 to 4 elements (main plane plus flaps), with elements added or removed freely
+- **Aerofoil types:** NACA 4-digit, NACA 5-digit (standard and reflex), Joukowski, Kármán–Trefftz (with trailing-edge angle) and imported `.dat` files (Selig or Lednicer, e.g. from airfoiltools.com). Every type can be inverted for downforce and given a trailing-edge thickness.
+- **Profile planes:** the midplane profile, the profile next to the endplate, any number of planes in between, and offsetting or copying the midplane
+- **Side profile editor:** pick any plane, then drag elements, scroll to change angle, Ctrl+scroll to change chord, and pivot about the LE, 25% chord or TE. It shows live slot gap and overlap, clash detection and a ground-clearance check.
+- **Planform helper:** sweep, dihedral, taper and twist
+- **Endplate:** rectangle, raked or freeform (drag the corners), auto-fit, corner radius, thickness and an optional footplate. Ride height can be set in one click.
+- **Sweep path:** through the LE, 25%, 50%, TE or any chord %, as a spline or a straight line, with LE and TE guide curves for SolidWorks sweeps and lofts
+- **SolidWorks-style 3D view:** rotate, pan, zoom to the cursor, tilt, a **Space-bar view selector** (standard views, Isometric/Trimetric/Dimetric, saved views) and zoom to fit. There is also a plan view.
+- **Export:** profiles, endplate, footplate, paths and guides as `.txt`, plus a project `.json`, a section table `.csv` and a SolidWorks import guide
+- **General:** undo/redo, and save/open projects
+
+## Controls
+| Side profile (X-Z) | |
+|---|---|
+| Click / drag | select / move element (Shift locks the axis) |
+| Wheel / Shift+wheel | angle ±0.5° / ±0.1° |
+| Ctrl+wheel | chord ±5 mm (Ctrl+Shift ±1 mm) |
+| Arrow keys | nudge 1 mm (Shift 0.1 mm) |
+
+| 3D view (SolidWorks style) | |
+|---|---|
+| Middle drag (or left drag) | rotate |
+| Ctrl+middle drag / right drag | pan |
+| Wheel / Shift+drag | zoom (the wheel zooms toward the cursor) |
+| Alt+drag, Q / E | tilt (roll) |
+| **Space** | view orientation selector |
+| F / double middle-click | zoom to fit |
+| Arrow keys | rotate 15° (Shift 90°) |
+
+## Coordinates
+X points rearward, Y is lateral (car centreline at Y = 0), and Z points up (ground at Z = 0). Units are mm, and you can export in mm or m with an optional offset into car coordinates.
+**Element angle:** a positive angle raises the trailing edge, which gives more downforce on an inverted profile.
+
+## Export folder
+```
+FrontWing_v1/
+  profiles/  P00_Midplane_E1_Main.txt ...      one curve per plane per element
+  paths/     Path_E1_Main_25pc.txt, Guide_E1_Main_LE.txt, Guide_E1_Main_TE.txt ...
+  endplate/  Endplate_inner_face.txt, Endplate_outer_face.txt, Footplate_*.txt
+  section_table.csv   FrontWing_v1.fwd.json   README_SolidWorks_import.txt
+```
+`README_SolidWorks_import.txt` has the step-by-step SolidWorks method: setting units, importing curves, converting them to sketches, sweeping or lofting with guide curves, and building the endplate, footplate and mirror.
+
+## Run from source / build locally
+```bash
+pip install numpy matplotlib pillow
+python wing_designer.py
+```
+On Windows you can instead double-click `run_from_source.bat`, or use `build_exe.bat` to build the EXE locally.

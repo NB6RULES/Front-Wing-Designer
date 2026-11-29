@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.build_venv/
+FrontWingDesigner.exe
+*.fwd.json
