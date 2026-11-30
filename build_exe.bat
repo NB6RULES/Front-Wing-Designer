@@ -42,12 +42,12 @@ if not exist ".build_venv\Scripts\python.exe" (
 set "VPY=.build_venv\Scripts\python.exe"
 "%VPY%" -m pip install --upgrade pip >nul
 echo Installing numpy, matplotlib, pillow, pyinstaller...
-"%VPY%" -m pip install numpy matplotlib pillow pyinstaller || goto :fail
+"%VPY%" -m pip install numpy matplotlib pillow pyinstaller tkinterdnd2 || goto :fail
 
 echo Building FrontWingDesigner.exe ...
 "%VPY%" -m PyInstaller --noconfirm --onefile --windowed --name FrontWingDesigner ^
     --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder ^
-    wing_designer.py || goto :fail
+    --collect-all tkinterdnd2 wing_designer.py || goto :fail
 
 copy /y "dist\FrontWingDesigner.exe" "FrontWingDesigner.exe" >nul
 echo.
@@ -62,6 +62,6 @@ echo.
 echo  Build failed - scroll up for the error.
 echo  Fallback: open "Anaconda Prompt", cd to this folder and run
 echo     pip install pyinstaller
-echo     pyinstaller --onefile --windowed --name FrontWingDesigner --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder wing_designer.py
+echo     pyinstaller --onefile --windowed --name FrontWingDesigner --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder --collect-all tkinterdnd2 wing_designer.py
 pause
 exit /b 1

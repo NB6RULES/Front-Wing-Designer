@@ -41,6 +41,12 @@ from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_
                        min_dist, loops_intersect, solidworks_guide, natural_cubic)
 import updater
 
+try:  # native drag & drop (tkdnd); the app still works without it
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    HAS_DND = True
+except Exception:  # noqa
+    HAS_DND = False
+
 APP = "Front Wing Designer"
 COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2"]
 
@@ -134,6 +140,7 @@ class App(tk.Tk):
         self.bind_all("<Control-o>", lambda e: self.open_project())
         self.bind_all("<Control-e>", lambda e: self.do_export())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._setup_drag_drop()
         # ---- updates
         self._upd_busy = False
         updater.cleanup_old()
@@ -1683,9 +1690,10 @@ class App(tk.Tk):
             return
         self.apply_element()
 
-    def import_dat(self):
-        path = filedialog.askopenfilename(title="Import aerofoil .dat",
-                                          filetypes=[("Aerofoil files", "*.dat *.txt *.csv"), ("All", "*.*")])
+    def import_dat(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title="Import aerofoil .dat",
+                                              filetypes=[("Aerofoil files", "*.dat *.txt *.csv"), ("All", "*.*")])
         if not path:
             return
 
@@ -2037,9 +2045,10 @@ class App(tk.Tk):
         except Exception as ex:
             messagebox.showerror(APP, f"Save failed:\n{ex}")
 
-    def open_project(self):
-        path = filedialog.askopenfilename(title="Open project",
-                                          filetypes=[("Front wing project", "*.fwd.json *.json"), ("All", "*.*")])
+    def open_project(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title="Open project",
+                                              filetypes=[("Front wing project", "*.fwd.json *.json"), ("All", "*.*")])
         if not path:
             return
         self.push_undo()
@@ -2050,6 +2059,72 @@ class App(tk.Tk):
             self.refresh_all(fit=True)
             self.title(f"{APP} v{VERSION} - {os.path.basename(path)}")
             self.set_status(f"Opened {path}")
+
+    # ================================================================ drag & drop
+    def _setup_drag_drop(self):
+        self._dnd_ok = False
+        if not HAS_DND:
+            return
+        try:
+            TkinterDnD.require(self)
+        except Exception as ex:  # noqa
+            print("Drag & drop unavailable:", ex)
+            return
+
+        def register(w):
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", self._on_drop)
+                w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+            except Exception:
+                pass
+            for c in w.winfo_children():
+                if not isinstance(c, (tk.Toplevel, tk.Menu)):
+                    register(c)
+        register(self)
+        self._dnd_ok = True
+        self.set_status("Ready - drag a project (.fwd.json) or aerofoil (.dat) onto the window to open it")
+
+    def _on_drop_enter(self, event):
+        self.set_status("Release to open: project (.json) or aerofoil (.dat / .txt)")
+        return event.action
+
+    def _on_drop_leave(self, event):
+        self.set_status("Ready")
+        return event.action
+
+    def _on_drop(self, event):
+        paths = list(self.tk.splitlist(event.data))
+        self.after(20, lambda: self.open_dropped(paths))
+        return event.action
+
+    def open_dropped(self, paths):
+        """Open files dropped on the window (or passed on the command line)."""
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
+            self.set_status("Nothing to open (drop files, not folders)")
+            return
+        projects = [p for p in files if p.lower().endswith(".json")]
+        foils = [p for p in files if os.path.splitext(p)[1].lower() in (".dat", ".txt", ".csv")]
+        other = [p for p in files if p not in projects and p not in foils]
+        if projects:
+            self.open_project(projects[0])
+            if len(projects) > 1:
+                messagebox.showinfo(APP, f"Opened {os.path.basename(projects[0])}.\n"
+                                         f"Only one project can be open at a time.")
+        elif foils:
+            name = self.model.elements[self.sel_elem].name
+            if len(foils) > 1:
+                messagebox.showinfo(APP, "Drop one aerofoil file at a time - it is applied to the selected "
+                                         "element.")
+                return
+            if messagebox.askyesno(APP, f"Use aerofoil '{os.path.basename(foils[0])}' for element '{name}'?"):
+                self.import_dat(foils[0])
+        if other:
+            messagebox.showwarning(APP, "Not opened (unsupported type):\n" +
+                                   "\n".join(os.path.basename(p) for p in other) +
+                                   "\n\nDrop a project (.fwd.json) or an aerofoil (.dat / .txt).")
 
     # ================================================================ help
     def _text_window(self, title, text):
@@ -2097,6 +2172,8 @@ PLAN VIEW
 
 GENERAL
   Ctrl+Z / Ctrl+Y undo / redo, Ctrl+S save project, Ctrl+O open, Ctrl+E export
+  Drag a project (.fwd.json) onto the window to open it, or an aerofoil (.dat) to
+  use it on the selected element. Dragging a project onto the EXE icon works too.
 """)
 
     # ================================================================ updates
@@ -2277,6 +2354,9 @@ def main():
         except Exception:
             pass
     app = App()
+    args = [a for a in sys.argv[1:] if os.path.isfile(a)]
+    if args:  # "Open with" / file dragged onto the EXE icon
+        app.after(300, lambda: app.open_dropped(args))
     app.mainloop()
 
 

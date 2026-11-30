@@ -39,6 +39,7 @@ startup check off in the same menu. (Auto-update is included from v1.2 onwards. 
 - **SolidWorks-style 3D view:** rotate, pan, zoom to the cursor, tilt, a **Space-bar view selector** (standard views, Isometric/Trimetric/Dimetric, saved views) and zoom to fit. There is also a plan view.
 - **Export:** profiles, endplate, footplate, paths and guides as `.txt`, plus a project `.json`, a section table `.csv` and a SolidWorks import guide
 - **General:** undo/redo, save/open projects, and **automatic updates** from GitHub releases
+- **Drag & drop:** drop a project (`.fwd.json`) onto the window to open it, or an aerofoil (`.dat`) to use it on the selected element. You can also drag a project onto the EXE icon, or use *Open with*.
 
 ## Controls
 | Side profile (X-Z) | |
