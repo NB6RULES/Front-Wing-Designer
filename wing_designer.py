@@ -628,7 +628,8 @@ class App(tk.Tk):
                                       ("endplate", "Endplate outlines"), ("footplate", "Footplate outlines"),
                                       ("paths", "Sweep paths (+ guides if enabled)"),
                                       ("json", "Project file (.fwd.json)"), ("csv", "Section table (.csv)"),
-                                      ("readme", "SolidWorks import guide (.txt)")]):
+                                      ("readme", "SolidWorks import guide (.txt)"),
+                                      ("all_curves", "all_curves folder (every curve, for macros)")]):
             v = tk.BooleanVar(value=True)
             self.ex_vars[k] = v
             ttk.Checkbutton(f, text=lab, variable=v).grid(row=i, column=0, columnspan=3, sticky="w", padx=6)

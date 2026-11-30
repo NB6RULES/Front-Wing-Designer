@@ -81,8 +81,10 @@ FrontWing_v1/
   profiles/  P00_Midplane_E1_Main.txt ...      one curve per plane per element
   paths/     Path_E1_Main_25pc.txt, Guide_E1_Main_LE.txt, Guide_E1_Main_TE.txt ...
   endplate/  Endplate_inner_face.txt, Endplate_outer_face.txt, Footplate_*.txt
+  all_curves/  a flat copy of every curve .txt above - point a SolidWorks batch-import macro here
   section_table.csv   FrontWing_v1.fwd.json   README_SolidWorks_import.txt
 ```
+`all_curves/` holds only curve files (no README or CSV) and is emptied at the start of each export, so a macro never picks up stale curves.
 `README_SolidWorks_import.txt` has the step-by-step SolidWorks method: setting units, importing curves, converting them to sketches, sweeping or lofting with guide curves, and building the endplate, footplate and mirror.
 
 ## Run from source / build locally

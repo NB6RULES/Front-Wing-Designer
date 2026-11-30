@@ -44,6 +44,7 @@ PATH_REFS = ["Leading edge (0%)", "Quarter chord (25%)", "Mid chord (50%)",
              "Trailing edge (100%)", "Custom %"]
 PATH_TYPES = ["Spline through all stations", "Straight (midplane -> endplate)"]
 SIDES = ["-Y side", "+Y side"]
+ALL_CURVES_DIR = "all_curves"
 PLACE_MODES = ["Offsets (wing coordinates + offset)", "Relative to car front"]
 CAR_X_DIRS = ["+X points rearward", "+X points forward"]
 EP_SHAPES = ["Rectangle", "Raked", "Custom"]
@@ -1065,7 +1066,8 @@ class WingModel:
     # ---------------- export ----------------
     def export(self, folder: str, opts: dict | None = None):
         o = {"profiles": True, "endplate": True, "footplate": True, "paths": True,
-             "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True}
+             "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True,
+             "all_curves": True}
         o.update(opts or {})
         s = self.settings
         sign = self.side_sign()
@@ -1074,6 +1076,15 @@ class WingModel:
         delim = {"Tab": "\t", "Space": " ", "Comma": ","}.get(s.delimiter, "\t")
         root = os.path.join(folder, safe_name(s.wing_name))
         written = []
+        all_dir = os.path.join(root, ALL_CURVES_DIR)
+        all_names = set()
+        if o["all_curves"] and os.path.isdir(all_dir):
+            for fn in os.listdir(all_dir):          # clear stale curves from a previous export
+                if fn.lower().endswith(".txt"):
+                    try:
+                        os.remove(os.path.join(all_dir, fn))
+                    except OSError:
+                        pass
 
         def write(rel, pts3, close=False):
             pts3 = np.asarray(pts3, float)
@@ -1082,10 +1093,20 @@ class WingModel:
             path = os.path.join(root, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             C = self.to_car(pts3) * scale + 0.0          # + 0.0 avoids "-0.0000"
+            text = "".join(f"{X:.{dec}f}{delim}{Y:.{dec}f}{delim}{Z:.{dec}f}\n" for X, Y, Z in C)
             with open(path, "w", encoding="utf-8", newline="\r\n") as f:
-                for X, Y, Z in C:
-                    f.write(f"{X:.{dec}f}{delim}{Y:.{dec}f}{delim}{Z:.{dec}f}\n")
+                f.write(text)
             written.append(path)
+            if o["all_curves"]:                     # flat copy for a SolidWorks batch-import macro
+                name = os.path.basename(rel)
+                if name in all_names:
+                    name = safe_name(os.path.dirname(rel)) + "__" + name
+                all_names.add(name)
+                os.makedirs(all_dir, exist_ok=True)
+                cp = os.path.join(all_dir, name)
+                with open(cp, "w", encoding="utf-8", newline="\r\n") as f:
+                    f.write(text)
+                written.append(cp)
 
         sts = self.stations_sorted()
         if o["profiles"]:
@@ -1201,6 +1222,8 @@ FOLDERS
   paths/     Path_E#   = sweep path through the chosen chord point (e.g. 25%)
              Guide_E#_LE / _TE = leading / trailing edge guide curves
   endplate/  Endplate inner/outer face outlines, corner vertices, footplate outlines
+  all_curves/ a flat copy of EVERY curve above (only curve .txt files) - point a
+             SolidWorks batch-import macro at this one folder
   section_table.csv   every plane / element parameter
   *.fwd.json          the project - reopen it in Front Wing Designer to keep editing
 

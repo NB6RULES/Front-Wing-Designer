@@ -31,6 +31,10 @@ with tempfile.TemporaryDirectory() as d:
     root, files = m.export(d)
     print(len(files), "files exported OK (flat endplate)")
     assert any("Path_E1" in f for f in files)
+    allc = os.listdir(os.path.join(root, w.ALL_CURVES_DIR))
+    curves = [f for f in files if f.endswith(".txt") and "README" not in f and w.ALL_CURVES_DIR not in f]
+    assert len(allc) == len(curves) and all(n.endswith(".txt") for n in allc), (len(allc), len(curves))
+    print(len(allc), "curves in all_curves/")
 
 # curved / toed / canted endplate with aerofoil plan section
 ep = m.endplate
