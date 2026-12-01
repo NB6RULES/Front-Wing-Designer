@@ -455,6 +455,29 @@ def densify_closed(pts, spacing=4.0):
     return np.array(out)
 
 
+def short_curve_name(fname: str) -> str:
+    """Short, macro-friendly names for the all_curves copies (they become SolidWorks feature names).
+    P03_Plane_Y300_E2_Flap1.txt -> Flap1_P3.txt, Guide_E1_Main_LE.txt -> Main_LE.txt, ..."""
+    stem = fname[:-4] if fname.lower().endswith(".txt") else fname
+    rules = [
+        (r"^P(\d+)_.*_E\d+_(.+)$", lambda m: f"{m.group(2)}_P{int(m.group(1))}"),
+        (r"^Path_E\d+_(.+)_\d+pc$", lambda m: f"{m.group(1)}_path"),
+        (r"^Guide_E\d+_(.+)_(LE|TE)$", lambda m: f"{m.group(1)}_{m.group(2)}"),
+        (r"^EP_midsurface_(\d+)_Z.*$", lambda m: f"EP_mid{int(m.group(1))}"),
+        (r"^EP_section_(\d+)_Z.*$", lambda m: f"EP_sec{int(m.group(1))}"),
+    ]
+    fixed = {"Endplate_inner_face": "EP_inner", "Endplate_outer_face": "EP_outer",
+             "Endplate_corner_vertices_inner": "EP_corners", "Endplate_side_outline_for_trim": "EP_trim",
+             "Footplate_bottom": "FP_bottom", "Footplate_top": "FP_top"}
+    if stem in fixed:
+        return fixed[stem] + ".txt"
+    for pat, fn in rules:
+        m = re.match(pat, stem)
+        if m:
+            return fn(m) + ".txt"
+    return fname
+
+
 def safe_name(s: str) -> str:
     s = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(s).strip())
     return s.strip("_") or "item"
@@ -1098,7 +1121,7 @@ class WingModel:
                 f.write(text)
             written.append(path)
             if o["all_curves"]:                     # flat copy for a SolidWorks batch-import macro
-                name = os.path.basename(rel)
+                name = short_curve_name(os.path.basename(rel))
                 if name in all_names:
                     name = safe_name(os.path.dirname(rel)) + "__" + name
                 all_names.add(name)
@@ -1241,8 +1264,9 @@ FOLDERS
   paths/     Path_E#   = sweep path through the chosen chord point (e.g. 25%)
              Guide_E#_LE / _TE = leading / trailing edge guide curves
   endplate/  Endplate inner/outer face outlines, corner vertices, footplate outlines
-  all_curves/ a flat copy of EVERY curve above (only curve .txt files) - point a
-             SolidWorks batch-import macro at this one folder
+  all_curves/ a flat copy of EVERY curve above (only curve .txt files) with SHORT names
+             (Main_P0 = Main element on plane 0 = midplane, Main_path, Main_LE, EP_inner,
+             EP_mid3, FP_bottom ...) - point a SolidWorks batch-import macro at this folder
   Import_to_SolidWorks.swb / .bas   ready-made import macro (see 0 below)
 
 0) QUICKEST: RUN THE MACRO

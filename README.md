@@ -93,6 +93,8 @@ Every export also writes **`Import_to_SolidWorks.swb`** (plus a `.bas` copy). To
 1. inserts every curve from `all_curves/`;
 2. for every aerofoil profile, creates a **plane through it**, a **sketch with the curve converted** into it, and a **line closing the blunt trailing edge** (coincident with both spline ends), so the sketches are ready for Loft or Sweep.
 
+Names are kept short: the sketch `Main_P0`, its plane `Main_P0_pl` and the curve `Main_P0_c` (P0 = midplane, counting outboard), plus `Main_path`, `Main_LE`, `Main_TE`, `EP_inner`, `EP_mid3`, `FP_bottom`, and so on.
+
 The macro finds the curves itself: first `all_curves` next to the macro, then the last export from the app, and otherwise it asks you to pick the folder. So you can also keep one `.swp` copy (import the `.bas`) and it will always load your latest export. Options such as skipping the TE line are constants at the top of the macro.
 `README_SolidWorks_import.txt` has the step-by-step SolidWorks method: setting units, importing curves, converting them to sketches, sweeping or lofting with guide curves, and building the endplate, footplate and mirror.
 

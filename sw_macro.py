@@ -26,9 +26,10 @@ def macro_text(default_folder: str, for_bas: bool = False) -> str:
 '   or: Tools > Macro > New (.swp) > VBA editor File > Import File > the .bas
 '
 ' 1. Inserts every curve .txt from the all_curves folder.
-' 2. For every aerofoil profile (P##_..._E#_...): makes a plane through it,
-'    a sketch on that plane with the curve converted into it, and a line that
-'    closes the blunt trailing edge (coincident with both spline ends).
+' 2. For every aerofoil profile (Main_P0, Flap1_P2 ...): a plane through it
+'    (Main_P0_pl), a sketch on that plane (Main_P0) with the curve converted into
+'    it, and a line closing the blunt trailing edge (coincident with both ends).
+'    P0 = midplane, numbers count outboard. Curves: Main_P0_c, Main_path ...
 ' Open (or create) a PART in millimetres first.
 ' ============================================================================
 Option Explicit
@@ -36,12 +37,13 @@ Option Explicit
 Const DEFAULT_FOLDER As String = "%FOLDER%"
 Const MAKE_PROFILE_SKETCHES As Boolean = True   ' planes + converted sketches for aerofoils
 Const CLOSE_TRAILING_EDGE As Boolean = True     ' line across the blunt trailing edge
-Const SKIP_CORNER_VERTICES As Boolean = True    ' skip Endplate_corner_vertices_*.txt
+Const SKIP_CORNER_VERTICES As Boolean = True    ' skip EP_corners.txt (endplate corner points)
 Const HIDE_HELPER_POINTS As Boolean = True      ' hide the 3-point helper 3D sketches
 
 Dim swApp As Object
 Dim swModel As Object
 Dim unitToM As Double
+Dim nTE As Long
 
 Sub main()
     Set swApp = Application.SldWorks
@@ -55,6 +57,7 @@ Sub main()
         Exit Sub
     End If
 
+    CloseSketch
     Dim folder As String
     folder = FindFolder()
     If folder = "" Then Exit Sub
@@ -64,7 +67,7 @@ Sub main()
     ReDim files(0)
     f = Dir(folder & "\*.txt")
     Do While f <> ""
-        If Not (SKIP_CORNER_VERTICES And InStr(1, f, "corner_vertices", vbTextCompare) > 0) Then
+        If Not (SKIP_CORNER_VERTICES And InStr(1, f, "corner", vbTextCompare) > 0) Then
             ReDim Preserve files(nf)
             files(nf) = f
             nf = nf + 1
@@ -86,7 +89,6 @@ Sub main()
     skm.AddToDB = True
     skm.DisplayWhenAdded = False
     On Error Resume Next
-    fm.EnableFeatureTree = False
     swModel.ActiveView.EnableGraphicsUpdate = False
     On Error GoTo 0
 
@@ -100,7 +102,7 @@ Sub main()
         If swModel.InsertCurveFile(fp) Then
             nCurves = nCurves + 1
             Set curveFeat = swModel.FeatureByPositionReverse(0)
-            SafeName curveFeat, base
+            SafeName curveFeat, IIf(IsProfile(files(i)), base & "_c", base)
             If MAKE_PROFILE_SKETCHES And IsProfile(files(i)) Then
                 msg = MakeProfileSketch(curveFeat, fp, base)
                 If msg = "" Then
@@ -117,7 +119,6 @@ Sub main()
     skm.AddToDB = oldAdd
     skm.DisplayWhenAdded = oldDisp
     On Error Resume Next
-    fm.EnableFeatureTree = True
     swModel.ActiveView.EnableGraphicsUpdate = True
     On Error GoTo 0
     swModel.ClearSelection2 True
@@ -126,14 +127,27 @@ Sub main()
 
     Dim rep As String
     rep = nCurves & " of " & nf & " curves inserted"
-    If MAKE_PROFILE_SKETCHES Then rep = rep & vbCrLf & nSk & " of " & nProf & " aerofoil sketches created (plane + converted curve" & IIf(CLOSE_TRAILING_EDGE, " + TE line)", ")")
+    If MAKE_PROFILE_SKETCHES Then rep = rep & vbCrLf & nSk & " of " & nProf & " aerofoil sketches created (plane + converted curve)"
+    If MAKE_PROFILE_SKETCHES And CLOSE_TRAILING_EDGE Then rep = rep & vbCrLf & nTE & " trailing-edge closing lines"
     If failed <> "" Then rep = rep & vbCrLf & vbCrLf & "Curve import failed:" & vbCrLf & failed
     If warn <> "" Then rep = rep & vbCrLf & vbCrLf & "Warnings:" & vbCrLf & warn
     MsgBox rep, vbInformation, "Front Wing import"
 End Sub
 
 ' ---------------------------------------------------------------- profile sketch
-Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal base As String) As String
+' Closes whatever sketch is open (2D or 3D) - never toggle blindly
+Sub CloseSketch()
+    Dim ask As Object
+    Set ask = swModel.GetActiveSketch2
+    If ask Is Nothing Then Exit Sub
+    If ask.Is3D Then
+        swModel.SketchManager.Insert3DSketch True
+    Else
+        swModel.SketchManager.InsertSketch True
+    End If
+End Sub
+
+Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal nm As String) As String
     Dim px() As Double, py() As Double, pz() As Double, n As Long
     n = ReadPoints(fp, px, py, pz)
     If n < 6 Then
@@ -142,8 +156,9 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
     End If
     Dim skm As Object
     Set skm = swModel.SketchManager
+    CloseSketch
 
-    ' 3 helper points: trailing edge, mid upper surface, mid lower surface
+    ' --- 3 helper points on the profile (TE, mid upper, mid lower) in a 3D sketch
     Dim i1 As Long, i2 As Long, i3 As Long
     i1 = 0: i2 = n \ 4: i3 = (3 * n) \ 4
     swModel.ClearSelection2 True
@@ -152,16 +167,16 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
     Set p1 = skm.CreatePoint(px(i1), py(i1), pz(i1))
     Set p2 = skm.CreatePoint(px(i2), py(i2), pz(i2))
     Set p3 = skm.CreatePoint(px(i3), py(i3), pz(i3))
-    skm.Insert3DSketch True
+    CloseSketch
     Dim ptsFeat As Object
     Set ptsFeat = swModel.FeatureByPositionReverse(0)
-    SafeName ptsFeat, "Pts_" & base
+    SafeName ptsFeat, nm & "_pts"
     If p1 Is Nothing Or p2 Is Nothing Or p3 Is Nothing Then
         MakeProfileSketch = "could not create helper points"
         Exit Function
     End If
 
-    ' plane through the 3 points (swRefPlaneReferenceConstraint_Coincident = 4)
+    ' --- plane through the 3 points (swRefPlaneReferenceConstraint_Coincident = 4)
     swModel.ClearSelection2 True
     Dim sd As Object
     Set sd = swModel.SelectionManager.CreateSelectData
@@ -176,20 +191,39 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
     End If
     Dim plFeat As Object
     Set plFeat = swModel.FeatureByPositionReverse(0)
-    SafeName plFeat, "Plane_" & base
+    If plFeat.GetTypeName2 <> "RefPlane" Then
+        MakeProfileSketch = "new plane not found in the tree"
+        Exit Function
+    End If
+    SafeName plFeat, nm & "_pl"
+    If HIDE_HELPER_POINTS Then
+        swModel.ClearSelection2 True
+        ptsFeat.Select2 False, 0
+        swModel.BlankSketch
+    End If
 
-    ' sketch on the plane
+    ' --- new sketch ON THAT PLANE
     swModel.ClearSelection2 True
-    plFeat.Select2 False, 0
+    If Not swModel.Extension.SelectByID2(plFeat.Name, "PLANE", 0, 0, 0, False, 0, Nothing, 0) Then
+        plFeat.Select2 False, 0
+    End If
     skm.InsertSketch True
     Dim sk As Object
     Set sk = swModel.GetActiveSketch2
     If sk Is Nothing Then
-        MakeProfileSketch = "sketch could not be opened on the plane"
+        MakeProfileSketch = "sketch could not be opened on " & plFeat.Name
+        Exit Function
+    End If
+    ' the profile must lie in the sketch plane (sketch Z = 0), otherwise stop
+    Dim q As Variant
+    q = ToSketch(sk, px(i2), py(i2), pz(i2))
+    If Abs(CDbl(q(2))) > 0.00001 Then
+        CloseSketch
+        MakeProfileSketch = "sketch did not open on " & plFeat.Name & " - skipped"
         Exit Function
     End If
 
-    ' Convert Entities of the curve (fallback: spline through the points)
+    ' --- Convert Entities of the curve (fallback: spline through the points)
     Dim before As Long, ok As Boolean
     before = SegCount(sk)
     swModel.ClearSelection2 True
@@ -201,6 +235,7 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
         ok = swModel.SketchUseEdge2(False)
     End If
     On Error GoTo 0
+    swModel.ClearSelection2 True
     If SegCount(sk) = before Then
         Dim arr() As Double, k As Long, s As Variant
         ReDim arr(3 * n - 1)
@@ -212,42 +247,56 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
         MakeProfileSketch = "Convert Entities refused - spline drawn from the points instead"
     End If
 
-    ' closing line across a blunt trailing edge
+    ' --- closing line across a blunt trailing edge, in THIS sketch, snapped to the spline ends
     If CLOSE_TRAILING_EDGE Then
         Dim gap As Double
         gap = Sqr((px(0) - px(n - 1)) ^ 2 + (py(0) - py(n - 1)) ^ 2 + (pz(0) - pz(n - 1)) ^ 2)
         If gap > 0.0000001 Then
-            Dim a As Variant, b As Variant
+            Dim a As Variant, b As Variant, ax As Double, ay As Double, bx As Double, by As Double
             a = ToSketch(sk, px(0), py(0), pz(0))
             b = ToSketch(sk, px(n - 1), py(n - 1), pz(n - 1))
-            skm.CreateLine CDbl(a(0)), CDbl(a(1)), 0#, CDbl(b(0)), CDbl(b(1)), 0#
-            Glue sk, CDbl(a(0)), CDbl(a(1))
-            Glue sk, CDbl(b(0)), CDbl(b(1))
+            ax = CDbl(a(0)): ay = CDbl(a(1)): bx = CDbl(b(0)): by = CDbl(b(1))
+            SnapToSketchPoint sk, ax, ay
+            SnapToSketchPoint sk, bx, by
+            skm.CreateLine ax, ay, 0#, bx, by, 0#
+            Glue sk, ax, ay
+            Glue sk, bx, by
+            nTE = nTE + 1
         End If
     End If
 
     swModel.ClearSelection2 True
-    skm.InsertSketch True
+    CloseSketch
     Dim skFeat As Object
     Set skFeat = swModel.FeatureByPositionReverse(0)
-    SafeName skFeat, "Sketch_" & base
-
-    If HIDE_HELPER_POINTS Then
-        swModel.ClearSelection2 True
-        ptsFeat.Select2 False, 0
-        swModel.BlankSketch
-        swModel.ClearSelection2 True
-    End If
+    SafeName skFeat, nm
+    swModel.ClearSelection2 True
 End Function
+
+' Move (x, y) onto the nearest existing sketch point (the converted spline's end)
+Sub SnapToSketchPoint(ByVal sk As Object, ByRef x As Double, ByRef y As Double)
+    Dim pts As Variant, i As Long, d As Double, best As Double, bi As Long
+    pts = sk.GetSketchPoints2
+    If IsEmpty(pts) Then Exit Sub
+    best = 1E+30: bi = -1
+    For i = 0 To UBound(pts)
+        d = (pts(i).X - x) ^ 2 + (pts(i).Y - y) ^ 2
+        If d < best Then best = d: bi = i
+    Next i
+    If bi >= 0 And best < 0.00000001 Then
+        x = pts(bi).X
+        y = pts(bi).Y
+    End If
+End Sub
 
 ' Make every sketch point lying at (x, y) coincident (joins line end to spline end)
 Sub Glue(ByVal sk As Object, ByVal x As Double, ByVal y As Double)
-    Dim pts As Variant, i As Long, first As Object, cnt As Long
+    Dim pts As Variant, i As Long, cnt As Long
     pts = sk.GetSketchPoints2
     If IsEmpty(pts) Then Exit Sub
     swModel.ClearSelection2 True
     For i = 0 To UBound(pts)
-        If Abs(pts(i).X - x) < 0.00001 And Abs(pts(i).Y - y) < 0.00001 Then
+        If Abs(pts(i).X - x) < 0.000001 And Abs(pts(i).Y - y) < 0.000001 Then
             pts(i).Select4 (cnt > 0), Nothing
             cnt = cnt + 1
         End If
@@ -276,8 +325,12 @@ Function SegCount(ByVal sk As Object) As Long
 End Function
 
 ' ---------------------------------------------------------------- files
+' all_curves short names: Main_P0.txt, Flap1_P12.txt ... are aerofoil profiles
 Function IsProfile(ByVal f As String) As Boolean
-    IsProfile = (f Like "P##_*") And (InStr(1, f, "_E", vbBinaryCompare) > 0)
+    Dim b As String
+    b = f
+    If LCase(Right(b, 4)) = ".txt" Then b = Left(b, Len(b) - 4)
+    IsProfile = (b Like "*_P#") Or (b Like "*_P##")
 End Function
 
 Function ReadPoints(ByVal fp As String, px() As Double, py() As Double, pz() As Double) As Long
