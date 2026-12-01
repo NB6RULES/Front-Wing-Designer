@@ -1,8 +1,8 @@
-name: Build Windows EXE
+name: Build Windows EXE (AI edition)
 
 on:
   push:
-    branches: [main]
+    branches: [ai-assistant]
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -30,11 +30,14 @@ jobs:
       - name: Stamp version
         shell: pwsh
         run: |
-          (Get-Content wing_core.py) -replace '^VERSION = ".*"', 'VERSION = "1.${{ github.run_number }}"' | Set-Content wing_core.py
+          (Get-Content wing_core.py) -replace '^VERSION = ".*"', 'VERSION = "1.${{ github.run_number }}-ai"' | Set-Content wing_core.py
 
       - name: Smoke test geometry + export
         run: |
           python tests/smoke_test.py
+
+      - name: AI assistant tests (fake provider servers, DPAPI key storage)
+        run: python tests/ai_test.py
 
       - name: Install OpenCascade (test only, not bundled)
         continue-on-error: true
@@ -45,7 +48,7 @@ jobs:
 
       - name: Build EXE
         run: >
-          pyinstaller --noconfirm --onefile --windowed --name FrontWingDesigner
+          pyinstaller --noconfirm --onefile --windowed --name FrontWingDesigner-AI
           --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder
           --collect-all tkinterdnd2
           --icon assets/icon.ico
@@ -53,20 +56,25 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FrontWingDesigner-windows
-          path: dist/FrontWingDesigner.exe
+          name: FrontWingDesigner-AI-windows
+          path: dist/FrontWingDesigner-AI.exe
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.${{ github.run_number }}
-          name: Front Wing Designer v1.${{ github.run_number }}
-          make_latest: true
-          files: dist/FrontWingDesigner.exe
+          tag_name: ai-v1.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Front Wing Designer AI v1.${{ github.run_number }}
+          prerelease: true
+          make_latest: false
+          files: dist/FrontWingDesigner-AI.exe
           body: |
             ${{ github.event.head_commit.message }}
 
             ---
-            Download **FrontWingDesigner.exe** below and run it - no install needed.
-            Already have v1.2 or newer? The app offers this update itself (Help > Check for updates).
+            **AI edition** (branch `ai-assistant`): everything in the normal app plus an **AI** tab -
+            paste your own Anthropic / OpenAI / Gemini (or OpenAI-compatible) API key, describe the wing
+            (optionally attach photos) and it builds the project JSON for you.
+            Download **FrontWingDesigner-AI.exe** below and run it - no install needed. It updates itself
+            to newer AI builds only (the stable app stays separate).
             Windows SmartScreen may warn because the EXE is unsigned: More info > Run anyway.

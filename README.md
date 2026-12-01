@@ -13,6 +13,27 @@
   <a href="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml"><img src="https://github.com/NB6RULES/Front-Wing-Designer/actions/workflows/build-exe.yml/badge.svg" alt="build"></a>
 </p>
 
+> ## AI edition (branch `ai-assistant`)
+> <a href="https://github.com/NB6RULES/Front-Wing-Designer/releases?q=ai-v&expanded=true"><img src="https://img.shields.io/badge/Download-FrontWingDesigner--AI.exe-8250df?style=for-the-badge&logo=windows&logoColor=white" alt="Download the AI edition"></a>
+>
+> Same app plus an **AI** tab: paste your own API key (Anthropic Claude, OpenAI, Google Gemini, or any
+> OpenAI-compatible endpoint such as OpenRouter, LM Studio or Ollama), describe the wing in words, optionally
+> attach reference photos, and it builds the project JSON for you and loads it into the editor.
+> Open the newest **ai-v1.N** pre-release on the page above and download `FrontWingDesigner-AI.exe`.
+>
+> - **Ask for a new wing or a change:** *"3-element hill-climb wing, 640 mm half span, flaps curl up into the
+>   endplate"* or *"open the slot gaps to 12 mm"*. With **Edit current design** ticked the AI sees your current
+>   project and changes only what you ask for.
+> - **Exact geometry from the app:** the AI does not guess flap coordinates. It asks the app to *place* each flap
+>   at a slot gap and overlap, to *curl* tips, *auto-fit* the endplate and set the *ride height*, so the slots are exact.
+> - **Checked before loading:** intersecting elements, parts below the ground and the clearance are checked first.
+>   Problems are sent back to the AI for up to two automatic repair rounds.
+> - **Undo and history:** every result is saved in `%APPDATA%\FrontWingDesigner\ai_history` (Save JSON as... gives it
+>   any name) and **Ctrl+Z** undoes it.
+> - **Your key stays on your PC:** it goes only to the provider you pick. *Remember key* stores it encrypted for your
+>   Windows user (DPAPI); **AI > Forget saved API keys** removes it. You pay the provider for what you use.
+> - **Separate updates:** the AI edition updates itself to newer AI builds only. The stable app below stays as it was.
+
 A desktop tool for designing a **multi-element motorsport front wing** and exporting point clouds for SolidWorks
 (**Insert > Curve > Curve Through XYZ Points**). You can design the profiles, endplate and sweep paths, check them in 2D and 3D, and export
 everything you need to sweep or loft the wing.

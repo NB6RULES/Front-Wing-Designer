@@ -28,9 +28,16 @@ import time
 import urllib.request
 
 REPO = "NB6RULES/Front-Wing-Designer"
+# Update channel: "stable" = main branch builds (tags v1.N, FrontWingDesigner.exe);
+# "ai" = ai-assistant branch builds (pre-releases ai-v1.N, FrontWingDesigner-AI.exe), so the AI
+# build only ever updates to newer AI builds and never to the stable app (and vice versa).
+CHANNEL = "ai"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
-RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
-ASSET_NAME = "FrontWingDesigner.exe"
+API_RELEASES = f"https://api.github.com/repos/{REPO}/releases?per_page=50"
+TAG_PREFIX = "ai-v" if CHANNEL == "ai" else "v"
+RELEASES_PAGE = (f"https://github.com/{REPO}/releases?q=ai-v&expanded=true" if CHANNEL == "ai"
+                 else f"https://github.com/{REPO}/releases/latest")
+ASSET_NAME = "FrontWingDesigner-AI.exe" if CHANNEL == "ai" else "FrontWingDesigner.exe"
 UA = {"User-Agent": "FrontWingDesigner-updater", "Accept": "application/vnd.github+json"}
 
 
@@ -75,15 +82,31 @@ def save_config(cfg):
 
 
 # ---------------------------------------------------------------- GitHub
-def fetch_latest(timeout=10):
-    req = urllib.request.Request(API_LATEST, headers=UA)
+def _get_json(url, timeout):
+    req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.load(r)
+        return json.load(r)
+
+
+def pick_channel_release(releases, prefix=None):
+    """Newest non-draft release whose tag starts with prefix (e.g. 'ai-v')."""
+    prefix = prefix or TAG_PREFIX
+    cands = [r for r in releases if not r.get("draft") and str(r.get("tag_name", "")).startswith(prefix)]
+    if not cands:
+        raise RuntimeError("No release found for this update channel yet")
+    return max(cands, key=lambda r: parse_version(r["tag_name"][len(prefix):]))
+
+
+def fetch_latest(timeout=10):
+    if CHANNEL == "ai":
+        data = pick_channel_release(_get_json(API_RELEASES, timeout))
+    else:
+        data = _get_json(API_LATEST, timeout)
     tag = data.get("tag_name", "")
     asset = next((a for a in data.get("assets", []) if a.get("name", "").lower() == ASSET_NAME.lower()), None)
     return {
         "tag": tag,
-        "version": tag.lstrip("vV"),
+        "version": tag[len(TAG_PREFIX):] if tag.startswith(TAG_PREFIX) else tag.lstrip("vV"),
         "name": data.get("name") or tag,
         "notes": data.get("body") or "",
         "page": data.get("html_url") or RELEASES_PAGE,

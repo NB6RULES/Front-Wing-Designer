@@ -40,6 +40,8 @@ from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_
                        PATH_TYPES, SIDES, PLACE_MODES, CAR_X_DIRS, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
                        min_dist, loops_intersect, solidworks_guide, natural_cubic)
 import updater
+from ai_panel import AIPanel, IMAGE_EXT
+import ai_assistant
 
 try:  # native drag & drop (tkdnd); the app still works without it
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -176,6 +178,11 @@ class App(tk.Tk):
         em.add_command(label="Undo  (Ctrl+Z)", command=self.undo)
         em.add_command(label="Redo  (Ctrl+Y)", command=self.redo)
         mb.add_cascade(label="Edit", menu=em)
+        am = tk.Menu(mb, tearoff=0)
+        am.add_command(label="AI designer", command=lambda: self.nb_left.select(self.ai_panel))
+        am.add_command(label="Open AI history folder", command=lambda: self.ai_panel.open_history())
+        am.add_command(label="Forget saved API keys", command=self.forget_ai_keys)
+        mb.add_cascade(label="AI", menu=am)
         hm = tk.Menu(mb, tearoff=0)
         hm.add_command(label="Mouse & keyboard controls", command=self.show_controls)
         hm.add_command(label="SolidWorks import steps", command=self.show_sw_help)
@@ -203,6 +210,8 @@ class App(tk.Tk):
 
         self.nb_left = ttk.Notebook(left)
         self.nb_left.pack(fill="both", expand=True)
+        self.ai_panel = AIPanel(self.nb_left, self)
+        self.nb_left.add(self.ai_panel, text="AI")
         self._tab_wing()
         self._tab_planes()
         self._tab_section()
@@ -2143,6 +2152,14 @@ class App(tk.Tk):
         if not files:
             self.set_status("Nothing to open (drop files, not folders)")
             return
+        images = [p for p in files if os.path.splitext(p)[1].lower() in IMAGE_EXT]
+        if images:
+            self.nb_left.select(self.ai_panel)
+            self.ai_panel.attach(images)
+            self.set_status(f"{len(images)} photo(s) attached to the AI request")
+            files = [p for p in files if p not in images]
+            if not files:
+                return
         projects = [p for p in files if p.lower().endswith(".json")]
         foils = [p for p in files if os.path.splitext(p)[1].lower() in (".dat", ".txt", ".csv")]
         other = [p for p in files if p not in projects and p not in foils]
@@ -2162,7 +2179,15 @@ class App(tk.Tk):
         if other:
             messagebox.showwarning(APP, "Not opened (unsupported type):\n" +
                                    "\n".join(os.path.basename(p) for p in other) +
-                                   "\n\nDrop a project (.fwd.json) or an aerofoil (.dat / .txt).")
+                                   "\n\nDrop a project (.fwd.json), an aerofoil (.dat / .txt) or reference photos for the AI.")
+
+    def forget_ai_keys(self):
+        cfg = ai_assistant.load_settings()
+        cfg["keys"] = {}
+        ai_assistant.save_settings(cfg)
+        self.ai_panel.cfg = cfg
+        self.ai_panel.v_key.set("")
+        messagebox.showinfo(APP, "Saved API keys were removed from this PC.")
 
     # ================================================================ help
     def _text_window(self, title, text):
