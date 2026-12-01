@@ -35,6 +35,12 @@ with tempfile.TemporaryDirectory() as d:
     curves = [f for f in files if f.endswith(".txt") and "README" not in f and w.ALL_CURVES_DIR not in f]
     assert len(allc) == len(curves) and all(n.endswith(".txt") for n in allc), (len(allc), len(curves))
     print(len(allc), "curves in all_curves/")
+    assert os.path.isfile(os.path.join(root, "Import_to_SolidWorks.swb"))
+    mac = open(os.path.join(root, "Import_to_SolidWorks.bas"), encoding="utf-8").read()
+    assert mac.startswith("Attribute VB_Name") and "InsertRefPlane(4, 0, 4, 0, 4, 0)" in mac
+    assert mac.count("Sub ") - mac.count("End Sub") - mac.count("Exit Sub") == 0
+    assert mac.count("Function ") - 2 * mac.count("End Function") - mac.count("Exit Function") == 0
+    print("SolidWorks macro written")
 
 # curved / toed / canted endplate with aerofoil plan section
 ep = m.endplate

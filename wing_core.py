@@ -1067,7 +1067,7 @@ class WingModel:
     def export(self, folder: str, opts: dict | None = None):
         o = {"profiles": True, "endplate": True, "footplate": True, "paths": True,
              "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True,
-             "all_curves": True}
+             "all_curves": True, "macro": True}
         o.update(opts or {})
         s = self.settings
         sign = self.side_sign()
@@ -1188,6 +1188,25 @@ class WingModel:
                                 f"{c.angle:.3f},{c.x_le:.2f},{c.z_le:.2f},{tx:.2f},{tz:.2f},"
                                 f"{c.camber_scale:.3f},{c.thickness_scale:.3f}\n")
             written.append(p)
+        if o["all_curves"] and o.get("macro", True):
+            import sw_macro
+            os.makedirs(all_dir, exist_ok=True)
+            with open(os.path.join(all_dir, sw_macro.ALL_CURVES_INFO), "w", encoding="utf-8") as f:
+                f.write(f"units={s.units}\nwing={s.wing_name}\n")
+            abs_all = os.path.abspath(all_dir)
+            for ext, bas in ((".swb", False), (".bas", True)):
+                p = os.path.join(root, "Import_to_SolidWorks" + ext)
+                with open(p, "w", encoding="utf-8", newline="") as f:
+                    f.write(sw_macro.macro_text(abs_all, for_bas=bas))
+                written.append(p)
+            try:  # pointer used by the macro to find the latest export
+                base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+                d = os.path.join(base, "FrontWingDesigner")
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "last_export.txt"), "w", encoding="utf-8") as f:
+                    f.write(abs_all + "\n")
+            except OSError:
+                pass
         if o["readme"]:
             p = os.path.join(root, "README_SolidWorks_import.txt")
             os.makedirs(root, exist_ok=True)
@@ -1224,6 +1243,17 @@ FOLDERS
   endplate/  Endplate inner/outer face outlines, corner vertices, footplate outlines
   all_curves/ a flat copy of EVERY curve above (only curve .txt files) - point a
              SolidWorks batch-import macro at this one folder
+  Import_to_SolidWorks.swb / .bas   ready-made import macro (see 0 below)
+
+0) QUICKEST: RUN THE MACRO
+   Open a new Part (MMGS), Tools > Macro > Run, set file type to *.swb, pick
+   Import_to_SolidWorks.swb. It inserts every curve and, for every aerofoil profile,
+   makes a plane through it, a sketch with the curve converted into it, and a line
+   closing the blunt trailing edge - ready for Loft / Sweep. (If your SolidWorks
+   refuses .swb: Tools > Macro > New, save a .swp, then in the VBA editor
+   File > Import File > Import_to_SolidWorks.bas, and run it.)
+   The macro finds the curves itself: all_curves next to the macro, otherwise the
+   last export from Front Wing Designer, otherwise it asks for the folder.
   section_table.csv   every plane / element parameter
   *.fwd.json          the project - reopen it in Front Wing Designer to keep editing
 

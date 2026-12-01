@@ -85,6 +85,13 @@ FrontWing_v1/
   section_table.csv   FrontWing_v1.fwd.json   README_SolidWorks_import.txt
 ```
 `all_curves/` holds only curve files (no README or CSV) and is emptied at the start of each export, so a macro never picks up stale curves.
+
+### One-click SolidWorks import (macro)
+Every export also writes **`Import_to_SolidWorks.swb`** (plus a `.bas` copy). To use it, open a new Part (MMGS), go to **Tools > Macro > Run**, set the file type to `*.swb`, and pick the macro. It:
+1. inserts every curve from `all_curves/`;
+2. for every aerofoil profile, creates a **plane through it**, a **sketch with the curve converted** into it, and a **line closing the blunt trailing edge** (coincident with both spline ends), so the sketches are ready for Loft or Sweep.
+
+The macro finds the curves itself: first `all_curves` next to the macro, then the last export from the app, and otherwise it asks you to pick the folder. So you can also keep one `.swp` copy (import the `.bas`) and it will always load your latest export. Options such as skipping the TE line are constants at the top of the macro.
 `README_SolidWorks_import.txt` has the step-by-step SolidWorks method: setting units, importing curves, converting them to sketches, sweeping or lofting with guide curves, and building the endplate, footplate and mirror.
 
 ## Run from source / build locally
