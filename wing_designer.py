@@ -640,10 +640,14 @@ class App(tk.Tk):
                                       ("json", "Project file (.fwd.json)"), ("csv", "Section table (.csv)"),
                                       ("readme", "SolidWorks import guide (.txt)"),
                                       ("all_curves", "all_curves folder (every curve, for macros)"),
-                                      ("macro", "SolidWorks import macro (.swb + .bas)")]):
+                                      ("macro", "SolidWorks import macro (.swb + .bas)"),
+                                      ("step", "STEP solid model (.step) - whole wing as solids")]):
             v = tk.BooleanVar(value=True)
             self.ex_vars[k] = v
             ttk.Checkbutton(f, text=lab, variable=v).grid(row=i, column=0, columnspan=3, sticky="w", padx=6)
+        self.v_step_both = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="STEP: both sides (full wing, mirrored)", variable=self.v_step_both).grid(
+            row=20, column=0, columnspan=3, sticky="w", padx=22)
         ttk.Button(p, text="EXPORT POINT CLOUDS", style="Accent.TButton", command=self.do_export).grid(
             row=3, column=0, sticky="we", padx=10, pady=8, ipady=6)
         self.txt_export = tk.Text(p, height=12, width=50, font=("Consolas", 8), wrap="none")
@@ -741,7 +745,7 @@ class App(tk.Tk):
                            "Alt+drag = tilt | Space = views | F = fit | arrows = rotate",
                   style="Small.TLabel", foreground="#555").pack(side="bottom", fill="x", padx=6)
         self.cv_3d.get_tk_widget().pack(fill="both", expand=True)
-        self._v3 = {"elev": 25.0, "azim": -125.0, "roll": 0.0, "zoom": 1.0, "center": None}
+        self._v3 = {"elev": 25.0, "azim": -125.0, "roll": 0.0, "pos": [0.0, 0.0, 1.0, 1.0]}
         self._v3_base = (np.zeros(3), np.ones(3))
         self._v3_drag = None
         self._saved_views = {}
@@ -914,6 +918,7 @@ class App(tk.Tk):
         self.v_ox.set(fmt(s.off_x, 2))
         self.v_oy.set(fmt(s.off_y, 2))
         self.v_oz.set(fmt(s.off_z, 2))
+        self.v_step_both.set(bool(s.step_both_sides))
         self.v_place.set(s.place_mode)
         self.v_cfx.set(fmt(s.car_front_x, 2))
         self.v_cfy.set(fmt(s.car_front_y, 2))
@@ -1099,14 +1104,17 @@ class App(tk.Tk):
     }
 
     def _apply_v3(self, draw=True):
+        """Zoom / pan by scaling and moving the whole 3D axes inside the figure.
+        The data limits never shrink, so nothing gets clipped at the axes box -
+        only the window edge limits what you see."""
         ax = self.ax_3d
         c0, rng = self._v3_base
+        h = rng / 2.0
+        ax.set_xlim(c0[0] - h[0], c0[0] + h[0])
+        ax.set_ylim(c0[1] - h[1], c0[1] + h[1])
+        ax.set_zlim(c0[2] - h[2], c0[2] + h[2])
+        ax.set_position(list(self._v3["pos"]))
         v = self._v3
-        c = c0 if v["center"] is None else v["center"]
-        h = rng / 2.0 / v["zoom"]
-        ax.set_xlim(c[0] - h[0], c[0] + h[0])
-        ax.set_ylim(c[1] - h[1], c[1] + h[1])
-        ax.set_zlim(c[2] - h[2], c[2] + h[2])
         try:
             ax.view_init(elev=v["elev"], azim=v["azim"], roll=v["roll"])
         except TypeError:
@@ -1114,43 +1122,24 @@ class App(tk.Tk):
         if draw:
             self.cv_3d.draw_idle()
 
-    def _v3_center(self):
-        return self._v3_base[0].copy() if self._v3["center"] is None else self._v3["center"].copy()
-
-    def _v3_screen_basis(self):
-        """Two data-space vectors spanning the screen plane, and the 2x2 pixel Jacobian."""
-        ax = self.ax_3d
-        v = self._v3
-        el, az = math.radians(v["elev"]), math.radians(v["azim"])
-        r = np.array([-math.sin(az), math.cos(az), 0.0])
-        u = np.array([-math.sin(el) * math.cos(az), -math.sin(el) * math.sin(az), math.cos(el)])
-        c = self._v3_center()
-        L = float(np.max(self._v3_base[1])) / 10.0
-        M = ax.get_proj()
-
-        def px(p):
-            x, y, _ = proj3d.proj_transform(p[0], p[1], p[2], M)
-            return ax.transData.transform((x, y))
-        p0 = px(c)
-        J = np.column_stack([(px(c + r * L) - p0) / L, (px(c + u * L) - p0) / L])
-        return r, u, J, p0
+    def _v3_fig_frac(self, px):
+        """Canvas pixel (x, y) -> figure fraction."""
+        bb = self.fig_3d.bbox            # same pixel units as mouse events
+        return np.array([px[0] / max(bb.width, 1), px[1] / max(bb.height, 1)], float)
 
     def v3_fit(self):
-        self._v3["zoom"] = 1.0
-        self._v3["center"] = None
+        self._v3["pos"] = [0.0, 0.0, 1.0, 1.0]
         self._apply_v3()
 
     def v3_zoom_by(self, f, at_px=None):
-        v = self._v3
-        if at_px is not None:
-            try:
-                r, u, J, p0 = self._v3_screen_basis()
-                a, b = np.linalg.solve(J, np.asarray(at_px, float) - p0)
-                p = self._v3_center() + a * r + b * u
-                v["center"] = p + (self._v3_center() - p) / f
-            except Exception:
-                pass
-        v["zoom"] = float(np.clip(v["zoom"] * f, 0.05, 200.0))
+        x0, y0, w, h = self._v3["pos"]
+        nw = float(np.clip(w * f, 0.05, 200.0))
+        f = nw / w
+        p = np.array([0.5, 0.5]) if at_px is None else self._v3_fig_frac(at_px)
+        # keep the figure point under the cursor fixed
+        nx0 = p[0] - (p[0] - x0) * f
+        ny0 = p[1] - (p[1] - y0) * f
+        self._v3["pos"] = [nx0, ny0, w * f, h * f]
         self._apply_v3()
 
     def v3_roll_by(self, d):
@@ -1168,7 +1157,7 @@ class App(tk.Tk):
     def v3_normal_to_plane(self):
         sg = self.model.side_sign()
         self._v3.update(elev=0.0, azim=-90.0 if sg < 0 else 90.0, roll=0.0)
-        self._v3["center"] = None
+        self._v3["pos"] = [0.0, 0.0, 1.0, 1.0]
         self._apply_v3()
         self.set_status("View: normal to the profile planes (looking inboard)")
 
@@ -1214,7 +1203,7 @@ class App(tk.Tk):
             nm = simpledialog.askstring(APP, "Name for this view:", parent=w)
             if nm:
                 st = dict(self._v3)
-                st["center"] = None if st["center"] is None else st["center"].copy()
+                st["pos"] = list(st["pos"])
                 self._saved_views[nm] = st
                 self.set_status(f"Saved view '{nm}'")
             w.destroy()
@@ -1225,7 +1214,7 @@ class App(tk.Tk):
         w.focus_set()
 
     def _restore_view(self, st):
-        self._v3.update({k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in st.items()})
+        self._v3.update({k: (list(v) if isinstance(v, list) else v) for k, v in st.items()})
         self._apply_v3()
 
     def on3_press(self, ev):
@@ -1244,12 +1233,8 @@ class App(tk.Tk):
             mode = "roll"
         else:
             mode = "rotate"
-        try:
-            basis = self._v3_screen_basis() if mode == "pan" else None
-        except Exception:
-            basis = None
-        self._v3_drag = {"mode": mode, "x": ev.x, "y": ev.y, "v": dict(self._v3), "c": self._v3_center(),
-                         "basis": basis}
+        self._v3_drag = {"mode": mode, "x": ev.x, "y": ev.y, "v": dict(self._v3),
+                         "pos": list(self._v3["pos"])}
 
     def on3_motion(self, ev):
         d = self._v3_drag
@@ -1263,14 +1248,14 @@ class App(tk.Tk):
         elif d["mode"] == "roll":
             v["roll"] = v0["roll"] + dx * 0.4
         elif d["mode"] == "zoom":
-            v["zoom"] = float(np.clip(v0["zoom"] * (1.01 ** dy), 0.05, 200.0))
-        elif d["mode"] == "pan" and d["basis"] is not None:
-            r, u, J, _ = d["basis"]
-            try:
-                a, b = np.linalg.solve(J, np.array([dx, dy], float))
-                v["center"] = d["c"] - a * r - b * u
-            except np.linalg.LinAlgError:
-                return
+            x0, y0, w, h = d["pos"]
+            f = float(np.clip(1.01 ** dy, 0.05 / w, 200.0 / w))
+            c = self._v3_fig_frac((d["x"], d["y"]))
+            v["pos"] = [c[0] - (c[0] - x0) * f, c[1] - (c[1] - y0) * f, w * f, h * f]
+        elif d["mode"] == "pan":
+            fx, fy = self._v3_fig_frac((dx, dy))
+            x0, y0, w, h = d["pos"]
+            v["pos"] = [x0 + fx, y0 + fy, w, h]
         self._apply_v3()
 
     def on3_release(self, ev):
@@ -1344,7 +1329,7 @@ class App(tk.Tk):
                 rows_x, rows_z = [], []
                 for y in ys:
                     X, Z = m.section_loop(ei, m.section_at(ei, y, smooth=smooth))
-                    step = max(1, len(X) // 70)
+                    step = max(1, len(X) // 120)
                     idx = list(range(0, len(X), step))
                     if idx[-1] != len(X) - 1:
                         idx.append(len(X) - 1)
@@ -1960,6 +1945,7 @@ class App(tk.Tk):
         s.off_x = fnum(self.v_ox, "X offset")
         s.off_y = fnum(self.v_oy, "Y offset")
         s.off_z = fnum(self.v_oz, "Z offset")
+        s.step_both_sides = bool(self.v_step_both.get())
         s.place_mode = self.v_place.get() or s.place_mode
         s.car_front_x = fnum(self.v_cfx, "Car front X")
         s.car_front_y = fnum(self.v_cfy, "Car front Y")
@@ -2023,7 +2009,11 @@ class App(tk.Tk):
             return
         rel = [os.path.relpath(f, root) for f in files]
         self.txt_export.delete("1.0", "end")
-        self.txt_export.insert("1.0", f"{len(files)} files written to\n{root}\n\n" + "\n".join(rel))
+        notes = getattr(self.model, "last_notes", [])
+        self.txt_export.insert("1.0", f"{len(files)} files written to\n{root}\n\n" +
+                               ("\n".join(notes) + "\n\n" if notes else "") + "\n".join(rel))
+        if any("failed" in n for n in notes):
+            messagebox.showwarning(APP, "\n".join(notes))
         self.set_status(f"Exported {len(files)} files to {root}")
         if messagebox.askyesno(APP, f"Exported {len(files)} files to:\n{root}\n\nOpen the folder?"):
             try:

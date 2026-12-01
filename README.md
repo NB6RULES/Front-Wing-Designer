@@ -88,6 +88,13 @@ FrontWing_v1/
 ```
 `all_curves/` holds only curve files (no README or CSV) and is emptied at the start of each export, so a macro never picks up stale curves.
 
+### Finished solid model (STEP)
+Tick **STEP solid model** in Export (it's on by default) and the export also writes **`<WingName>.step`**: every element, the endplate and the footplate as real **solid bodies** with smooth B-spline surfaces, placed in your car coordinates. Open it in SolidWorks (multibody part) or import it straight into Star-CCM+. Nothing needs rebuilding. Tick **both sides** to get the full mirrored wing, with each element as one body across the centreline.
+
+- Elements are lofted through every plane you defined, with a flat trailing-edge face and flat end caps.
+- Straight or curved endplates and the footplate are separate bodies. Where the wing runs into a curved endplate (tip extension) or the footplate sits under the endplate, the bodies overlap slightly, so a *Combine / Unite* gives one watertight part.
+- Every build checks the STEP output with OpenCascade (valid closed solids, volumes match the designed sections).
+
 ### One-click SolidWorks import (macro)
 Every export also writes **`Import_to_SolidWorks.swb`** (plus a `.bas` copy). To use it, open a new Part (MMGS), go to **Tools > Macro > Run**, set the file type to `*.swb`, and pick the macro. It:
 1. inserts every curve from `all_curves/`;

@@ -36,6 +36,13 @@ jobs:
         run: |
           python tests/smoke_test.py
 
+      - name: Install OpenCascade (test only, not bundled)
+        continue-on-error: true
+        run: pip install cadquery-ocp
+
+      - name: Validate STEP solids with OpenCascade
+        run: python tests/step_validate.py
+
       - name: Build EXE
         run: >
           pyinstaller --noconfirm --onefile --windowed --name FrontWingDesigner

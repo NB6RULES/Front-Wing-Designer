@@ -160,6 +160,7 @@ class Settings:
     car_x_dir: str = "+X points rearward"
     wing_gap_front: float = 0.0         # wing front-most point this far behind the car front (mm)
     export_dir: str = ""
+    step_both_sides: bool = False       # STEP: mirror to the full (two-sided) wing
 
 
 def _dc_from_dict(cls, d):
@@ -1009,8 +1010,8 @@ class WingModel:
         """Front-most X (internal coords) of the whole wing assembly."""
         xs = [float(self.section_loop(ei, st.sections[ei])[0].min())
               for st in self.stations for ei in range(self.n_elem())]
-        if self.endplate.enabled:
-            xs.append(float(self.endplate_vertices()[:, 0].min()))
+        if self.endplate.enabled:      # the real (rounded) outline, not the sharp corner points
+            xs.append(float(self.endplate_outline()[:, 0].min()))
         return min(xs)
 
     def relative_to_front(self) -> bool:
@@ -1090,7 +1091,7 @@ class WingModel:
     def export(self, folder: str, opts: dict | None = None):
         o = {"profiles": True, "endplate": True, "footplate": True, "paths": True,
              "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True,
-             "all_curves": True, "macro": True}
+             "all_curves": True, "macro": True, "step": True}
         o.update(opts or {})
         s = self.settings
         sign = self.side_sign()
@@ -1230,6 +1231,17 @@ class WingModel:
                     f.write(abs_all + "\n")
             except OSError:
                 pass
+        self.last_notes = []
+        if o.get("step"):
+            import step_export
+            p = os.path.join(root, f"{safe_name(s.wing_name)}.step")
+            os.makedirs(root, exist_ok=True)
+            try:
+                names, notes = step_export.export_step(self, p, both_sides=s.step_both_sides)
+                written.append(p)
+                self.last_notes = [f"STEP: {len(names)} solid bodies ({', '.join(names)})"] + notes
+            except Exception as ex:  # noqa - never lose the curve export because of the solid
+                self.last_notes = [f"STEP export failed: {ex}"]
         if o["readme"]:
             p = os.path.join(root, "README_SolidWorks_import.txt")
             os.makedirs(root, exist_ok=True)
@@ -1268,6 +1280,8 @@ FOLDERS
              (Main_P0 = Main element on plane 0 = midplane, Main_path, Main_LE, EP_inner,
              EP_mid3, FP_bottom ...) - point a SolidWorks batch-import macro at this folder
   Import_to_SolidWorks.swb / .bas   ready-made import macro (see 0 below)
+  <name>.step  the finished wing as SOLID bodies (every element, endplate, footplate) in car
+               coordinates - File > Open in SolidWorks / import into Star-CCM+, no rebuilding
 
 0) QUICKEST: RUN THE MACRO
    Open a new Part (MMGS), Tools > Macro > Run, set file type to *.swb, pick
