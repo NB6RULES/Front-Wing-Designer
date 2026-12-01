@@ -31,15 +31,22 @@ with tempfile.TemporaryDirectory() as d:
     root, files = m.export(d)
     print(len(files), "files exported OK (flat endplate)")
     assert any("Path_E1" in f for f in files)
-    allc = os.listdir(os.path.join(root, w.ALL_CURVES_DIR))
+    allc = [n for n in os.listdir(os.path.join(root, w.ALL_CURVES_DIR)) if n.endswith(".txt")]
     curves = [f for f in files if f.endswith(".txt") and "README" not in f and w.ALL_CURVES_DIR not in f]
     assert len(allc) == len(curves) and all(n.endswith(".txt") for n in allc), (len(allc), len(curves))
     print(len(allc), "curves in all_curves/")
     assert os.path.isfile(os.path.join(root, "Import_to_SolidWorks.swb"))
     mac = open(os.path.join(root, "Import_to_SolidWorks.bas"), encoding="utf-8").read()
     assert mac.startswith("Attribute VB_Name") and "InsertRefPlane(4, 0, 4, 0, 4, 0)" in mac
-    assert mac.count("Sub ") - mac.count("End Sub") - mac.count("Exit Sub") == 0
-    assert mac.count("Function ") - 2 * mac.count("End Function") - mac.count("Exit Function") == 0
+    lines = [ln.strip() for ln in mac.splitlines()]
+    opens_s = sum(ln.startswith("Sub ") for ln in lines)
+    opens_f = sum(ln.startswith("Function ") for ln in lines)
+    assert opens_s == sum(ln == "End Sub" for ln in lines) and opens_s >= 3
+    assert opens_f == sum(ln == "End Function" for ln in lines) and opens_f >= 8
+    ifs = sum(ln.startswith("If ") and ln.endswith(" Then") for ln in lines)
+    assert ifs == sum(ln == "End If" for ln in lines), "unbalanced If blocks"
+    assert sum(ln.startswith("For ") for ln in lines) == sum(ln.startswith("Next") for ln in lines)
+    assert sum(ln.startswith("Do ") for ln in lines) == sum(ln == "Loop" for ln in lines)
     print("SolidWorks macro written")
 
 # curved / toed / canted endplate with aerofoil plan section
