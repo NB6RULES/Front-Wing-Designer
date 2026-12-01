@@ -133,7 +133,7 @@ Sub main()
 End Sub
 
 ' ---------------------------------------------------------------- profile sketch
-Function MakeProfileSketch(curveFeat As Object, fp As String, base As String) As String
+Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal base As String) As String
     Dim px() As Double, py() As Double, pz() As Double, n As Long
     n = ReadPoints(fp, px, py, pz)
     If n < 6 Then
@@ -206,7 +206,7 @@ Function MakeProfileSketch(curveFeat As Object, fp As String, base As String) As
         ReDim arr(3 * n - 1)
         For k = 0 To n - 1
             s = ToSketch(sk, px(k), py(k), pz(k))
-            arr(3 * k) = s(0): arr(3 * k + 1) = s(1): arr(3 * k + 2) = 0
+            arr(3 * k) = CDbl(s(0)): arr(3 * k + 1) = CDbl(s(1)): arr(3 * k + 2) = 0#
         Next k
         skm.CreateSpline2 (arr), False
         MakeProfileSketch = "Convert Entities refused - spline drawn from the points instead"
@@ -220,9 +220,9 @@ Function MakeProfileSketch(curveFeat As Object, fp As String, base As String) As
             Dim a As Variant, b As Variant
             a = ToSketch(sk, px(0), py(0), pz(0))
             b = ToSketch(sk, px(n - 1), py(n - 1), pz(n - 1))
-            skm.CreateLine a(0), a(1), 0, b(0), b(1), 0
-            Glue sk, a(0), a(1)
-            Glue sk, b(0), b(1)
+            skm.CreateLine CDbl(a(0)), CDbl(a(1)), 0#, CDbl(b(0)), CDbl(b(1)), 0#
+            Glue sk, CDbl(a(0)), CDbl(a(1))
+            Glue sk, CDbl(b(0)), CDbl(b(1))
         End If
     End If
 
@@ -241,7 +241,7 @@ Function MakeProfileSketch(curveFeat As Object, fp As String, base As String) As
 End Function
 
 ' Make every sketch point lying at (x, y) coincident (joins line end to spline end)
-Sub Glue(sk As Object, x As Double, y As Double)
+Sub Glue(ByVal sk As Object, ByVal x As Double, ByVal y As Double)
     Dim pts As Variant, i As Long, first As Object, cnt As Long
     pts = sk.GetSketchPoints2
     If IsEmpty(pts) Then Exit Sub
@@ -256,7 +256,7 @@ Sub Glue(sk As Object, x As Double, y As Double)
     swModel.ClearSelection2 True
 End Sub
 
-Function ToSketch(sk As Object, x As Double, y As Double, z As Double) As Variant
+Function ToSketch(ByVal sk As Object, ByVal x As Double, ByVal y As Double, ByVal z As Double) As Variant
     Dim mu As Object, mp As Object, d(2) As Double
     Set mu = swApp.GetMathUtility
     d(0) = x: d(1) = y: d(2) = z
@@ -265,7 +265,7 @@ Function ToSketch(sk As Object, x As Double, y As Double, z As Double) As Varian
     ToSketch = mp.ArrayData
 End Function
 
-Function SegCount(sk As Object) As Long
+Function SegCount(ByVal sk As Object) As Long
     Dim v As Variant
     v = sk.GetSketchSegments
     If IsEmpty(v) Then
@@ -276,11 +276,11 @@ Function SegCount(sk As Object) As Long
 End Function
 
 ' ---------------------------------------------------------------- files
-Function IsProfile(f As String) As Boolean
+Function IsProfile(ByVal f As String) As Boolean
     IsProfile = (f Like "P##_*") And (InStr(1, f, "_E", vbBinaryCompare) > 0)
 End Function
 
-Function ReadPoints(fp As String, px() As Double, py() As Double, pz() As Double) As Long
+Function ReadPoints(ByVal fp As String, px() As Double, py() As Double, pz() As Double) As Long
     Dim ff As Integer, ln As String, t As Variant, j As Long, n As Long, v(2) As Double, c As Long
     ReDim px(0): ReDim py(0): ReDim pz(0)
     ff = FreeFile
@@ -306,7 +306,7 @@ Function ReadPoints(fp As String, px() As Double, py() As Double, pz() As Double
     ReadPoints = n
 End Function
 
-Function ReadUnits(folder As String) As Double
+Function ReadUnits(ByVal folder As String) As Double
     ReadUnits = 0.001
     Dim p As String, ff As Integer, ln As String
     p = folder & "\%INFO%"
@@ -320,7 +320,7 @@ Function ReadUnits(folder As String) As Double
     Close #ff
 End Function
 
-Function DirExists(p As String) As Boolean
+Function DirExists(ByVal p As String) As Boolean
     If p = "" Then Exit Function
     On Error Resume Next
     DirExists = (GetAttr(p) And vbDirectory) = vbDirectory
@@ -362,7 +362,7 @@ Function FindFolder() As String
     FindFolder = BrowseFolder()
 End Function
 
-Sub SafeName(feat As Object, nm As String)
+Sub SafeName(ByVal feat As Object, ByVal nm As String)
     If feat Is Nothing Then Exit Sub
     On Error Resume Next
     feat.Name = nm
