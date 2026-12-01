@@ -922,6 +922,28 @@ class WingModel:
         dy = dy + (z - zb) * math.tan(math.radians(ep.cant_angle))
         return dy
 
+    def endplate_face_breaks(self):
+        """x positions where the endplate faces are not smooth: (C1 breaks, C0 kinks, sqrt-like points)."""
+        ep = self.endplate
+        x0, x1 = self.endplate_xrange()
+        L = max(x1 - x0, 1e-6)
+        breaks, kinks, fine = [], [], []
+        if ep.rear_curve_offset:
+            breaks.append(x0 + float(np.clip(ep.rear_curve_start / 100.0, 0.0, 0.99)) * L)
+        if ep.front_curve_offset:
+            breaks.append(x0 + float(np.clip(ep.front_curve_end / 100.0, 0.01, 1.0)) * L)
+        if ep.section != "Constant thickness":
+            xs = np.linspace(x0, x1, 4001)
+            f = (0.2969 * np.sqrt((xs - x0) / L) - 0.1260 * (xs - x0) / L - 0.3516 * ((xs - x0) / L) ** 2
+                 + 0.2843 * ((xs - x0) / L) ** 3 - 0.1036 * ((xs - x0) / L) ** 4) / 0.10015 * ep.thickness / 2.0
+            clamp = f < 0.4
+            for i in range(1, len(xs)):
+                if clamp[i] != clamp[i - 1]:
+                    kinks.append(float(0.5 * (xs[i] + xs[i - 1])))
+            kinks += [x0, x1]
+            fine += [k for k in kinks]
+        return breaks, kinks, fine
+
     def endplate_half_thickness(self, x):
         ep = self.endplate
         x = np.asarray(x, float)

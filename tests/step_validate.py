@@ -85,4 +85,38 @@ with tempfile.TemporaryDirectory() as d:
             ol = mod.endplate_outline()
             exp.append(area(ol[:, 0], ol[:, 1]) * mod.endplate.thickness)
         check(p, len(names), exp)
+# endplate / footplate shapes: a fixed random sweep (sharp corners, aerofoil noses, kinks, toe, cant)
+import random
+rnd = random.Random(7)
+fixed = [dict(shape="Raked", front_rake=22.0, rear_rake=-8.0, corner_r=25.0, thickness=10.0, toe_angle=2.0,
+              cant_angle=0.0, rear_curve_offset=30.0, rear_curve_start=45.0, front_curve_offset=0.0,
+              section="Constant thickness", footplate=True),
+         dict(shape="Rectangle", corner_r=0.0, thickness=14.0, section="Aerofoil (rounded LE)", toe_angle=0.9,
+              cant_angle=0.0, rear_curve_offset=0.0, front_curve_offset=0.0, footplate=True)]
+with tempfile.TemporaryDirectory() as d:
+    for i in range(10):
+        mod = w.WingModel(); mod.load_preset(w.PRESETS[rnd.choice([1, 2])]); ep = mod.endplate
+        ep.shape = rnd.choice(["Rectangle", "Raked"])
+        ep.front_rake, ep.rear_rake = rnd.uniform(-10, 30), rnd.uniform(-15, 15)
+        ep.corner_r = rnd.choice([0, 8, 25, 40]); ep.thickness = rnd.choice([4, 6, 10, 14])
+        ep.rear_curve_offset = rnd.choice([0, 15, 30, 50]); ep.rear_curve_start = rnd.uniform(10, 80)
+        ep.front_curve_offset = rnd.choice([0, 0, 10, 25]); ep.front_curve_end = rnd.uniform(10, 60)
+        ep.toe_angle = rnd.uniform(-4, 4); ep.cant_angle = rnd.choice([0, 0, -5, 4])
+        ep.section = rnd.choice(["Constant thickness", "Aerofoil (rounded LE)"])
+        ep.footplate = rnd.random() < 0.6
+        ep.fp_inboard, ep.fp_outboard = rnd.uniform(0, 50), rnd.uniform(0, 40)
+        if i < len(fixed):                       # shapes that once failed
+            for k, val in fixed[i].items():
+                setattr(ep, k, val)
+        mod.autofit_endplate()
+        bodies, _ = step_export.wing_bodies(mod, False)
+        keep = [b for b in bodies if b[0] in ("Endplate", "Footplate")]
+        orig = step_export.wing_bodies
+        step_export.wing_bodies = lambda model, both, _k=keep: (_k, [])
+        p = os.path.join(d, f"ep{i}.step")
+        step_export.export_step(mod, p, False)
+        step_export.wing_bodies = orig
+        print(f"endplate sweep {i}: {ep.shape}, {ep.section}, r={ep.corner_r}, t={ep.thickness}, "
+              f"curves {ep.rear_curve_offset}/{ep.front_curve_offset}, footplate={ep.footplate}")
+        check(p, len(keep))
 print("STEP validation OK")

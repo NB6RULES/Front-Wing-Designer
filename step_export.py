@@ -94,6 +94,97 @@ class Surface:
         self.D = D
 
 
+class BSurf:
+    """Explicit B-spline surface: control net P[u][v], knots U, V, degrees pu, pv."""
+
+    def __init__(self, P, U, V, pu, pv):
+        self.P = np.asarray(P, float)
+        self.U, self.V = np.asarray(U, float), np.asarray(V, float)
+        self.pu, self.pv = pu, pv
+
+    def mapped(self, f):
+        """Same surface after an affine point map f (N x 3 -> N x 3), e.g. placement or mirroring."""
+        nu, nv = self.P.shape[:2]
+        return BSurf(f(self.P.reshape(-1, 3)).reshape(nu, nv, 3), self.U, self.V, self.pu, self.pv)
+
+    def value(self, u, v):
+        nu, nv = self.P.shape[:2]
+        i = _span(nu - 1, self.pu, u, self.U)
+        j = _span(nv - 1, self.pv, v, self.V)
+        Nu, Nv = _basis(i, u, self.pu, self.U), _basis(j, v, self.pv, self.V)
+        return np.einsum("a,b,abk->k", Nu, Nv, self.P[i - self.pu:i + 1, j - self.pv:j + 1])
+
+
+def strip_surface(rows, t0, t1, breaks=(), kinks=(), fine=(), h=5.0, p=3, V=(0.0, 0.0, 1.0, 1.0)):
+    """B-spline surface through 2 rows of points rows[j](t) -> N x 3, t in [t0, t1], linear across.
+    Each row is collocated in a cubic spline space with knots every <= h, double knots at C1 breaks,
+    triple knots at C0 kinks and graded extra knots next to the points in `fine` (a square-root nose),
+    so piecewise-quadratic rows (the endplate faces) are reproduced exactly and lines stay lines."""
+    special = [(b, 2) for b in breaks] + [(k, p) for k in kinks]
+    special = [(b, m) for b, m in special if t0 + 1e-3 < b < t1 - 1e-3]
+    n_int = max(1, int(math.ceil((t1 - t0) / h)))
+    reg = [t for t in np.linspace(t0, t1, n_int + 1)[1:-1]
+           if all(abs(t - b) > 0.3 * h for b, _ in special)]
+    for c in fine:
+        for d in (0.05, 0.15, 0.35, 0.7, 1.4, 2.8):
+            for t in (c - d, c + d):
+                if t0 + 1e-3 < t < t1 - 1e-3 and all(abs(t - b) > 0.02 for b, _ in special):
+                    reg.append(t)
+    knots = sorted(reg + [b for b, m in special for _ in range(m)])
+    U = np.r_[[t0] * (p + 1), knots, [t1] * (p + 1)]
+    n = len(U) - p - 1
+    g = np.array([U[i + 1:i + p + 1].mean() for i in range(n)])          # Greville abscissae
+    g[0], g[-1] = t0, t1
+    A = np.zeros((n, n))
+    for k, u in enumerate(g):
+        i = _span(n - 1, p, u, U)
+        A[k, i - p:i + 1] = _basis(i, u, p, U)
+    P = np.stack([np.linalg.solve(A, np.asarray(row(g), float)) for row in rows], axis=1)   # n x 2 x 3
+    for j, row in enumerate(rows):                                      # pin the corners exactly
+        P[0, j], P[-1, j] = np.asarray(row(np.array([t0, t1])), float)
+    return BSurf(P, U, V, p, 1)
+
+
+def graph_cap(fy, x0, x1, z0, z1, breaks=(), kinks=(), fine=(), h=5.0):
+    """Surface y = fy(x, z) over [x0, x1] x [z0, z1] (fy linear in z), parametrised by u = x, v = z."""
+    rows = [lambda t, z=z: np.column_stack([t, fy(t, np.full_like(t, z)), np.full_like(t, z)]) for z in (z0, z1)]
+    return strip_surface(rows, x0, x1, breaks, kinks, fine, h, V=(z0, z0, z1, z1))
+
+
+def wall_on_caps(ci, co, a, b):
+    """Ruled side face along the straight side-view edge a -> b (x, z) whose two long edges are exactly
+    the traces of the cap surfaces ci / co (graph_cap surfaces, u = x, v = z, linear in z).
+    Along the edge the cap is (cubic spline in x) x (linear in z) = a degree-4 spline with the cap's
+    x-knots one multiplicity higher, so collocating in that space reproduces it exactly and the
+    side face meets both caps without any gap or overlap."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    L = float(np.linalg.norm(b - a))
+    dx = b[0] - a[0]
+    ts, p = [], 3
+    if abs(dx) > 1e-9:
+        p = ci.pu + 1
+        kx, mx = _mults(ci.U[ci.pu + 1:-(ci.pu + 1)])
+        for x, mult in zip(kx, mx):
+            t = (x - a[0]) / dx * L
+            if 1e-6 < t < L - 1e-6:
+                ts += [t] * min(p, mult + 1)
+    U = np.r_[[0.0] * (p + 1), sorted(ts), [L] * (p + 1)]
+    n = len(U) - p - 1
+    g = np.array([U[i + 1:i + p + 1].mean() for i in range(n)])
+    g[0], g[-1] = 0.0, L
+    A = np.zeros((n, n))
+    for k, u in enumerate(g):
+        i = _span(n - 1, p, u, U)
+        A[k, i - p:i + 1] = _basis(i, u, p, U)
+    q = a + np.outer(g / L, b - a)
+    P = np.zeros((n, 2, 3))
+    for j, cap in enumerate((ci, co)):
+        pts = np.array([cap.value(x, z) for x, z in q])
+        P[:, j] = np.linalg.solve(A, pts)
+        P[0, j], P[-1, j] = pts[0], pts[-1]
+    return BSurf(P, U, (0.0, 0.0, 1.0, 1.0), p, 1)
+
+
 def _mults(U):
     uniq, mult = [], []
     for u in U:
@@ -196,7 +287,8 @@ def build_body(w: StepWriter, name, sections, cap_grids=None):
     through the grid instead of a plane (the section's edges must lie on it)."""
     K, S = len(sections), len(sections[0])
     flip = _signed_volume(sections, S) < 0
-    surfs = [Surface([sections[k][s] for k in range(K)]) for s in range(S)]
+    sides = (cap_grids or {}).get("sides", {})                 # exact side faces {segment: BSurf}
+    surfs = [sides[s] if s in sides else Surface([sections[k][s] for k in range(K)]) for s in range(S)]
     # vertices at both caps, at the start of every segment
     V = {}
     for kk in (0, K - 1):
@@ -237,7 +329,12 @@ def build_body(w: StepWriter, name, sections, cap_grids=None):
         if not fwd:
             pts = pts[::-1]
         normal = _newell(pts)
-        if cap_grids and kk in cap_grids:
+        if cap_grids and kk in cap_grids and isinstance(cap_grids[kk], BSurf):
+            cs = cap_grids[kk]
+            a0 = cs.P.shape[0] // 2
+            nat = np.cross(cs.P[a0 + 1, 0] - cs.P[a0 - 1, 0], cs.P[a0, -1] - cs.P[a0, 0])  # ~ Su x Sv
+            faces.append(face(loop, w.bsurface(cs), bool(np.dot(nat, normal) > 0)))
+        elif cap_grids and kk in cap_grids:
             G = np.asarray(cap_grids[kk], float)
             cs = Surface(G)
             i, j = G.shape[0] // 2, G.shape[1] // 2
@@ -386,32 +483,36 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
         zb = float(v[:, 1].min())
         ol = m.endplate_outline(spacing=3.0)                      # rounded outline in (x, z)
         flat = m.endplate_is_flat()
-        segs2d = []
+        breaks, kinks, fine = m.endplate_face_breaks()
+        caps, ci, co = None, None, None
+        if not flat:                                              # curved faces: B-spline caps
+            bx = (ol[:, 0].min() - 6, ol[:, 0].max() + 6, ol[:, 1].min() - 6, ol[:, 1].max() + 6)
+            ci = graph_cap(lambda x, z: m.endplate_faces_at(x, z)[0], *bx, breaks, kinks, fine)
+            co = graph_cap(lambda x, z: m.endplate_faces_at(x, z)[1], *bx, breaks, kinks, fine)
+        segs2d, walls = [], {}
         for kind, pts in _outline_pieces(v, ep.corner_r):
             if kind == "line" and not flat:                       # straight in side view, curved in 3-D
+                walls[len(segs2d)] = wall_on_caps(ci, co, pts[0], pts[-1]).mapped(car)
                 L = float(np.linalg.norm(pts[1] - pts[0]))
-                n = max(4, min(40, int(L / 8.0) + 2))
-                pts = np.column_stack([np.linspace(pts[0, 0], pts[1, 0], n), np.linspace(pts[0, 1], pts[1, 1], n)])
+                n = max(4, min(150, int(L / 4.0) + 2))
+                pts = pts[0] + np.outer(np.linspace(0.0, 1.0, n), pts[1] - pts[0])
             segs2d.append(pts)
         inner_secs, outer_secs = [], []
         for sg in segs2d:
-            yi, yo = m.endplate_faces_at(sg[:, 0], sg[:, 1])
+            if flat:
+                yi, yo = m.endplate_faces_at(sg[:, 0], sg[:, 1])
+            else:                                                 # points on the caps themselves
+                yi = np.array([ci.value(x, z)[1] for x, z in sg])
+                yo = np.array([co.value(x, z)[1] for x, z in sg])
             inner_secs.append(car(np.column_stack([sg[:, 0], yi, sg[:, 1]])))
             outer_secs.append(car(np.column_stack([sg[:, 0], yo, sg[:, 1]])))
         secs = [inner_secs, outer_secs]                           # ruled wall through the thickness
-        caps = None
-        if not m.endplate_is_flat():                              # curved faces: B-spline caps
-            xs = np.linspace(ol[:, 0].min() - 6, ol[:, 0].max() + 6, 28)
-            zs = np.linspace(ol[:, 1].min() - 6, ol[:, 1].max() + 6, 22)
-            X, Z = np.meshgrid(xs, zs)
-            Yi, Yo = m.endplate_faces_at(X, Z)
-            gi = car(np.column_stack([X.ravel(), Yi.ravel(), Z.ravel()])).reshape(len(zs), len(xs), 3)
-            go = car(np.column_stack([X.ravel(), Yo.ravel(), Z.ravel()])).reshape(len(zs), len(xs), 3)
-            caps = {0: gi, 1: go}
+        if not flat:
+            caps = {0: ci.mapped(car), 1: co.mapped(car), "sides": walls}
         bodies.append(("Endplate", secs, caps))
         if both_sides:
-            mc = {k: np.apply_along_axis(lambda p: mirror(p[None, :])[0], 2, g) for k, g in caps.items()} \
-                if caps else None
+            mc = {0: caps[0].mapped(mirror), 1: caps[1].mapped(mirror),
+                  "sides": {k: c.mapped(mirror) for k, c in walls.items()}} if caps else None
             bodies.append(("Endplate_2", [[mirror(sg) for sg in sec] for sec in secs], mc))
         if ep.footplate:
             vv = m.endplate_vertices()
