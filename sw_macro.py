@@ -44,6 +44,7 @@ Dim swApp As Object
 Dim swModel As Object
 Dim unitToM As Double
 Dim nTE As Long
+Dim nJoined As Long
 
 Sub main()
     Set swApp = Application.SldWorks
@@ -125,7 +126,7 @@ Sub main()
     Dim rep As String
     rep = nCurves & " of " & nf & " curves inserted"
     If MAKE_PROFILE_SKETCHES Then rep = rep & vbCrLf & nSk & " of " & nProf & " aerofoil sketches created (plane + converted curve)"
-    If MAKE_PROFILE_SKETCHES And CLOSE_TRAILING_EDGE Then rep = rep & vbCrLf & nTE & " trailing-edge closing lines"
+    If MAKE_PROFILE_SKETCHES And CLOSE_TRAILING_EDGE Then rep = rep & vbCrLf & nTE & " trailing-edge lines drawn, " & nJoined & " fully joined (closed sketches)"
     If failed <> "" Then rep = rep & vbCrLf & vbCrLf & "Curve import failed:" & vbCrLf & failed
     If warn <> "" Then rep = rep & vbCrLf & vbCrLf & "Warnings:" & vbCrLf & warn
     MsgBox rep, vbInformation, "Front Wing import"
@@ -257,13 +258,21 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
                     Next j
                 Next i
             End If
+            Dim ax As Double, ay As Double, bx As Double, by As Double, found As Boolean
             If bi >= 0 And bestEr < 0.25 * gap + 0.00001 Then
-                Dim ax As Double, ay As Double, bx As Double, by As Double
                 ax = pts(bi).X: ay = pts(bi).Y: bx = pts(bj).X: by = pts(bj).Y
+                found = True
+            Else
+                found = SplineEnds(sk, ax, ay, bx, by)
+            End If
+            If found Then
                 skm.CreateLine ax, ay, 0#, bx, by, 0#
-                Glue sk, ax, ay
-                Glue sk, bx, by
                 nTE = nTE + 1
+                If JoinAt(sk, ax, ay) And JoinAt(sk, bx, by) Then
+                    nJoined = nJoined + 1
+                Else
+                    note = note & " TE line drawn but its ends could not be merged - add Merge relations by hand."
+                End If
             Else
                 note = note & " Trailing-edge ends not found - close the TE by hand."
             End If
@@ -279,21 +288,74 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
     If note <> "" Then MakeProfileSketch = "note:" & note
 End Function
 
-' Make every sketch point lying at (x, y) coincident (joins line end to spline end)
-Sub Glue(ByVal sk As Object, ByVal x As Double, ByVal y As Double)
+' Number of sketch points sitting at (x, y)
+Function CountAt(ByVal sk As Object, ByVal x As Double, ByVal y As Double) As Long
+    Dim pts As Variant, i As Long
+    pts = sk.GetSketchPoints2
+    If IsEmpty(pts) Then Exit Function
+    For i = 0 To UBound(pts)
+        If Abs(pts(i).X - x) < 0.000001 And Abs(pts(i).Y - y) < 0.000001 Then CountAt = CountAt + 1
+    Next i
+End Function
+
+Sub SelectAt(ByVal sk As Object, ByVal x As Double, ByVal y As Double)
     Dim pts As Variant, i As Long, cnt As Long
+    swModel.ClearSelection2 True
     pts = sk.GetSketchPoints2
     If IsEmpty(pts) Then Exit Sub
-    swModel.ClearSelection2 True
     For i = 0 To UBound(pts)
         If Abs(pts(i).X - x) < 0.000001 And Abs(pts(i).Y - y) < 0.000001 Then
             pts(i).Select4 (cnt > 0), Nothing
             cnt = cnt + 1
         End If
     Next i
-    If cnt >= 2 Then swModel.SketchAddConstraints "sgCOINCIDENT"
-    swModel.ClearSelection2 True
 End Sub
+
+' Join the line end to the spline end at (x, y): Merge (point-point), else Coincident.
+' Returns True when the points really became one (or were already one).
+Function JoinAt(ByVal sk As Object, ByVal x As Double, ByVal y As Double) As Boolean
+    If CountAt(sk, x, y) < 2 Then
+        JoinAt = True
+        Exit Function
+    End If
+    SelectAt sk, x, y
+    swModel.SketchAddConstraints "sgMERGEPOINTS"
+    swModel.ClearSelection2 True
+    If CountAt(sk, x, y) >= 2 Then
+        SelectAt sk, x, y
+        swModel.SketchAddConstraints "sgCOINCIDENT"
+        swModel.ClearSelection2 True
+    End If
+    JoinAt = (CountAt(sk, x, y) < 2)
+End Function
+
+' End points of the (converted) spline, read from the spline itself
+Function SplineEnds(ByVal sk As Object, ByRef ax As Double, ByRef ay As Double, _
+                    ByRef bx As Double, ByRef by As Double) As Boolean
+    Dim segs As Variant, i As Long, v As Variant
+    segs = sk.GetSketchSegments
+    If IsEmpty(segs) Then Exit Function
+    On Error Resume Next
+    For i = 0 To UBound(segs)
+        ' GetType 3 = swSketchSPLINE
+        If segs(i).GetType = 3 Then
+            v = Empty
+            v = segs(i).GetPoints2
+            If Not IsEmpty(v) Then
+                If UBound(v) >= 1 Then
+                    ax = v(0).X: ay = v(0).Y
+                    bx = v(UBound(v)).X: by = v(UBound(v)).Y
+                    If Err.Number = 0 Then
+                        SplineEnds = True
+                        Exit For
+                    End If
+                End If
+            End If
+            Err.Clear
+        End If
+    Next i
+    On Error GoTo 0
+End Function
 
 Function ToSketch(ByVal sk As Object, ByVal x As Double, ByVal y As Double, ByVal z As Double) As Variant
     Dim mu As Object, mp As Object, d(2) As Double
