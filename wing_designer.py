@@ -401,6 +401,23 @@ class App(tk.Tk):
         ttk.Button(f, text="Apply planform (sets endplate plane, re-interpolates)",
                    command=self.apply_planform).grid(row=5, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
+        f = self._lf(p, "Tip curl (span bends up / down into the endplate)", 3)
+        self.v_tc_el = tk.StringVar(value="All elements")
+        self.v_tc_start = tk.StringVar(value="520")
+        self.v_tc_angle = tk.StringVar(value="60")
+        self.v_tc_n = tk.StringVar(value="4")
+        self.cb_tc_el = self._row(f, 0, "Element", self.v_tc_el, 16, "combo", ["All elements"])
+        self._row(f, 1, "Curl starts at |Y|", self.v_tc_start, 8, tip="mm from centreline")
+        self._row(f, 2, "Curl angle at the endplate", self.v_tc_angle, 8, tip="deg, + up / - down")
+        self._row(f, 3, "Planes along the curl", self.v_tc_n, 8, "spin", (1, 12, 1))
+        ttk.Button(f, text="Apply tip curl", style="Accent.TButton", command=self.apply_tip_curl).grid(
+            row=4, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        ttk.Label(f, text="The element's leading edge follows a circular arc from the start Y to the endplate "
+                          "plane and every section rolls with it - e.g. flaps +60 deg curling up into the "
+                          "endplate, main plane -25 deg rolling its tip down. Planes are added for you; run it "
+                          "once per element (Ctrl+Z to undo).", style="Small.TLabel", foreground="#555",
+                  wraplength=360).grid(row=5, column=0, columnspan=3, sticky="w", padx=6)
+
     # ================================================================ tab: section
     def _tab_section(self):
         sf = ScrollFrame(self.nb_left)
@@ -429,12 +446,14 @@ class App(tk.Tk):
         self._row(f, 3, "Leading edge Z", self.v_zle, 10, cmd=self.apply_section, tip="mm above ground")
         self._row(f, 4, "Camber scale", self.v_cam, 10, cmd=self.apply_section, tip="1 = as aerofoil")
         self._row(f, 5, "Thickness scale", self.v_thk, 10, cmd=self.apply_section, tip="1 = as aerofoil")
-        self._row(f, 6, "Rotate / scale about", self.v_pivot, 14, "combo", PIVOTS)
-        self._row(f, 7, "Apply changes to ALL planes", self.v_allst, kind="check", tip="(as deltas)")
+        self.v_curl = tk.StringVar()
+        self._row(f, 6, "Curl (roll about LE)", self.v_curl, 10, cmd=self.apply_section, tip="deg, + span up")
+        self._row(f, 7, "Rotate / scale about", self.v_pivot, 14, "combo", PIVOTS)
+        self._row(f, 8, "Apply changes to ALL planes", self.v_allst, kind="check", tip="(as deltas)")
         ttk.Button(f, text="Apply section", style="Accent.TButton", command=self.apply_section).grid(
-            row=8, column=0, columnspan=3, sticky="we", padx=6, pady=4)
+            row=9, column=0, columnspan=3, sticky="we", padx=6, pady=4)
         ttk.Button(f, text="Copy this plane's profile to all planes", command=self.copy_section_all).grid(
-            row=9, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+            row=10, column=0, columnspan=3, sticky="we", padx=6, pady=2)
 
         f = self._lf(p, "Slot placement (behind previous element)", 2)
         self.v_gap = tk.StringVar(value="12")
@@ -872,6 +891,9 @@ class App(tk.Tk):
         self.cb_pf_el["values"] = ["All elements"] + el_labels
         if self.v_pf_el.get() not in self.cb_pf_el["values"]:
             self.v_pf_el.set("All elements")
+        self.cb_tc_el["values"] = ["All elements"] + el_labels
+        if self.v_tc_el.get() not in self.cb_tc_el["values"]:
+            self.v_tc_el.set("All elements")
 
     def refresh_fields(self):
         m, s = self.model, self.model.settings
@@ -900,6 +922,7 @@ class App(tk.Tk):
         self.v_zle.set(fmt(sec.z_le, 2))
         self.v_cam.set(fmt(sec.camber_scale, 3))
         self.v_thk.set(fmt(sec.thickness_scale, 3))
+        self.v_curl.set(fmt(getattr(sec, "curl", 0.0), 2))
         ep = m.endplate
         for k, v in self.ep_vars.items():
             val = getattr(ep, k)
@@ -994,7 +1017,8 @@ class App(tk.Tk):
             ax.plot([sec.x_le], [sec.z_le], "o", color=c, ms=5 if sel else 3, mec="k", zorder=5)
             tx, tz = m.chord_point(sec, 1.0)
             ax.plot([sec.x_le, tx], [sec.z_le, tz], color=c, lw=0.6, ls="-.", alpha=0.7, zorder=4)
-            ax.annotate(f"{m.elements[ei].name}\n{sec.angle:.1f}°  c{sec.chord:.0f}", (sec.x_le, sec.z_le),
+            curl_txt = f"  curl {sec.curl:+.0f}°" if abs(getattr(sec, "curl", 0.0)) > 0.05 else ""
+            ax.annotate(f"{m.elements[ei].name}\n{sec.angle:.1f}°  c{sec.chord:.0f}{curl_txt}", (sec.x_le, sec.z_le),
                         xytext=(-8, -22 if ei == 0 else 10), textcoords="offset points", fontsize=7,
                         color=c, ha="right" if ei == 0 else "left", zorder=7)
             if self.v_pshow.get():
@@ -1039,8 +1063,8 @@ class App(tk.Tk):
         sg = m.side_sign()
         sts = m.stations_sorted()
         for ei, e in enumerate(m.elements):
-            le = np.array([[st.sections[ei].x_le, sg * st.y] for st in sts])
-            te = np.array([[m.chord_point(st.sections[ei], 1.0)[0], sg * st.y] for st in sts])
+            le = np.array([m.chord_point3d(st.sections[ei], 0.0, st.y)[:2] for st in sts]) * [1, sg]
+            te = np.array([m.chord_point3d(st.sections[ei], 1.0, st.y)[:2] for st in sts]) * [1, sg]
             poly = np.vstack([le, te[::-1]])
             ax.fill(poly[:, 0], poly[:, 1], color=color(ei), alpha=0.25)
             ax.plot(le[:, 0], le[:, 1], color=color(ei), lw=1.5, label=f"{e.name} LE/TE")
@@ -1326,28 +1350,26 @@ class App(tk.Tk):
                 for a, b in zip(sts, sts[1:]):
                     ys.extend(np.linspace(a.y, b.y, res, endpoint=False))
                 ys.append(sts[-1].y)
-                rows_x, rows_z = [], []
+                rows = []
                 for y in ys:
-                    X, Z = m.section_loop(ei, m.section_at(ei, y, smooth=smooth))
-                    step = max(1, len(X) // 120)
-                    idx = list(range(0, len(X), step))
-                    if idx[-1] != len(X) - 1:
-                        idx.append(len(X) - 1)
-                    rows_x.append(X[idx])
-                    rows_z.append(Z[idx])
-                GX = np.array(rows_x)
-                GZ = np.array(rows_z)
-                GY = np.repeat(np.array(ys)[:, None], GX.shape[1], axis=1)
+                    P = m.section_points3d(ei, m.section_at(ei, y, smooth=smooth), y)
+                    step = max(1, len(P) // 120)
+                    idx = list(range(0, len(P), step))
+                    if idx[-1] != len(P) - 1:
+                        idx.append(len(P) - 1)
+                    rows.append(P[idx])
+                G = np.array(rows)
+                GX, GY, GZ = G[:, :, 0], G[:, :, 1], G[:, :, 2]
                 for sd in sides:
                     ax.plot_surface(GX, sd * GY, GZ, color=c, alpha=0.85, linewidth=0, antialiased=False,
                                     shade=True, zorder=1)
                 allP.append(np.column_stack([GX.ravel(), GY.ravel(), GZ.ravel()]))
             if self.v3_prof.get():
                 for st in sts:
-                    X, Z = m.section_loop(ei, st.sections[ei])
+                    P = m.section_points3d(ei, st.sections[ei], st.y)
                     for sd in sides:
-                        ax.plot(X, np.full_like(X, sd * st.y), Z, color="k", lw=0.7, zorder=5)
-                    allP.append(np.column_stack([X, np.full_like(X, st.y), Z]))
+                        ax.plot(P[:, 0], sd * P[:, 1], P[:, 2], color="k", lw=0.7, zorder=5)
+                    allP.append(P)
             if self.v3_path.get() and self.v_pshow.get():
                 cp = m.curve_points(ei, m.path_fraction(), densify=max(int(m.settings.path_densify), 40))
                 for sd in sides:
@@ -1803,6 +1825,18 @@ class App(tk.Tk):
             self.refresh_all()
             self.set_status("Planform applied")
 
+    def apply_tip_curl(self):
+        def f():
+            sel = self.v_tc_el.get()
+            eis = list(range(self.model.n_elem())) if sel == "All elements" else [int(sel.split()[0][1:]) - 1]
+            R = self.model.apply_tip_curl(eis, fnum(self.v_tc_start, "curl start"),
+                                          fnum(self.v_tc_angle, "curl angle"), int(fnum(self.v_tc_n, "planes")))
+            self.set_status(f"Tip curl applied (arc radius {R:.0f} mm) - see the 3D view")
+        self.push_undo()
+        if self.guard(f):
+            self.refresh_all()
+            self._dirty3d = True
+
     # ================================================================ actions: section
     def apply_section(self):
         def f():
@@ -1812,12 +1846,13 @@ class App(tk.Tk):
             new = dict(chord=fnum(self.v_chord, "Chord"), angle=fnum(self.v_angle, "Angle"),
                        x_le=fnum(self.v_xle, "LE X"), z_le=fnum(self.v_zle, "LE Z"),
                        camber_scale=fnum(self.v_cam, "Camber scale"),
-                       thickness_scale=fnum(self.v_thk, "Thickness scale"))
+                       thickness_scale=fnum(self.v_thk, "Thickness scale"),
+                       curl=fnum(self.v_curl, "Curl"))
             if new["chord"] <= 0:
                 raise ValueError("Chord must be > 0")
             pf = PIVOT_FRAC[self.v_pivot.get()]
             old = dict(chord=sec.chord, angle=sec.angle, x_le=sec.x_le, z_le=sec.z_le,
-                       camber_scale=sec.camber_scale, thickness_scale=sec.thickness_scale)
+                       camber_scale=sec.camber_scale, thickness_scale=sec.thickness_scale, curl=sec.curl)
             delta = {k: new[k] - old[k] for k in new}
             targets = m.stations if self.v_allst.get() else [self.cur_station]
             for s in targets:
@@ -1826,6 +1861,7 @@ class App(tk.Tk):
                 t.z_le += delta["z_le"]
                 t.camber_scale = max(0.0, t.camber_scale + delta["camber_scale"])
                 t.thickness_scale = max(0.05, t.thickness_scale + delta["thickness_scale"])
+                t.curl = float(np.clip(t.curl + delta["curl"], -90.0, 90.0))
                 if abs(delta["chord"]) > 1e-9 or abs(delta["angle"]) > 1e-9:
                     m.set_chord_angle(t, t.chord + delta["chord"], t.angle + delta["angle"], pf)
         self.push_undo()

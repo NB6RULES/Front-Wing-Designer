@@ -10,6 +10,7 @@ try:
     from OCP.BRepGProp import BRepGProp
     from OCP.TopoDS import TopoDS
     from OCP.IFSelect import IFSelect_RetDone
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Check
 except ImportError:
     print("OCP not installed - STEP validation skipped")
     sys.exit(0)
@@ -30,8 +31,10 @@ def check(path, expect, expected_vols=None):
         g = GProp_GProps(); BRepGProp.VolumeProperties_s(sol, g, 1e-6)
         nf = 0; fe = TopExp_Explorer(sol, TopAbs_FACE)
         while fe.More(): nf += 1; fe.Next()
-        print(f"   solid {n}: valid={ok} faces={nf} volume={g.Mass()/1000:.1f} cm3")
+        clean = BRepAlgoAPI_Check(sol, True, True).IsValid()
+        print(f"   solid {n}: valid={ok} self-intersection-free={clean} faces={nf} volume={g.Mass()/1000:.1f} cm3")
         assert ok, "invalid solid"
+        assert clean, "solid folds through itself"
         assert g.Mass() > 0, "negative / zero volume (inside-out)"
         if expected_vols and n < len(expected_vols) and expected_vols[n]:
             err = abs(g.Mass() - expected_vols[n]) / expected_vols[n]
@@ -54,6 +57,18 @@ m3 = w.WingModel(); m3.load_preset(w.PRESETS[2]); m3.endplate.footplate = True
 m3.settings.place_mode = w.PLACE_MODES[1]; m3.settings.car_front_x = 3601.46; m3.settings.car_front_y = 497.31
 m3.settings.car_x_dir = w.CAR_X_DIRS[1]
 cases.append(("full wing both sides, car placement", m3, True))
+m4 = w.WingModel(); m4.load_preset(w.PRESETS[2])       # hill-climb style: growing flaps + tip curl
+for st in m4.stations:
+    pass
+m4.add_station(150); m4.add_station(400)
+for st in m4.stations_sorted():
+    f = st.y / m4.end().y
+    st.sections[1].chord, st.sections[2].chord = 40 + 120 * f, 30 + 90 * f
+    st.sections[1].angle, st.sections[2].angle = 6 + 26 * f, 10 + 45 * f
+    m4.place_element(1, st, 11, 20); m4.place_element(2, st, 10, 16)
+m4.apply_tip_curl([1, 2], 520, 60, 4); m4.apply_tip_curl([0], 590, -25, 3)
+m4.endplate.rear_curve_offset = 30; m4.endplate.footplate = True; m4.autofit_endplate()
+cases.append(("hill-climb: growing flaps, tip curl up/down, both sides", m4, True))
 with tempfile.TemporaryDirectory() as d:
     for i, (label, mod, both) in enumerate(cases):
         p = os.path.join(d, f"t{i}.step")

@@ -86,6 +86,8 @@ class Section:
     z_le: float = 130.0
     camber_scale: float = 1.0
     thickness_scale: float = 1.0
+    curl: float = 0.0                   # deg: section rolled about its LE line (parallel to X);
+                                        # + = span bends UP (winglet / flap curl), - = bends DOWN
 
 
 @dataclass
@@ -397,6 +399,38 @@ def natural_cubic(xk, yk, xq):
     return yk[idx] + b[idx] * dx + c[idx] * dx ** 2 + d[idx] * dx ** 3
 
 
+def pchip(xk, yk, xq):
+    """Monotone piecewise-cubic Hermite interpolation (Fritsch-Carlson): smooth, never overshoots."""
+    xk = np.asarray(xk, float)
+    yk = np.asarray(yk, float)
+    xq = np.asarray(xq, float)
+    n = len(xk)
+    if n < 3:
+        return np.interp(xq, xk, yk)
+    h = np.diff(xk)
+    d = np.diff(yk) / h
+    m = np.zeros(n)
+    for k in range(1, n - 1):
+        if d[k - 1] * d[k] > 0:
+            w1, w2 = 2 * h[k] + h[k - 1], h[k] + 2 * h[k - 1]
+            m[k] = (w1 + w2) / (w1 / d[k - 1] + w2 / d[k])
+
+    def end(h0, h1, d0, d1):
+        e = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if np.sign(e) != np.sign(d0):
+            return 0.0
+        if np.sign(d0) != np.sign(d1) and abs(e) > abs(3 * d0):
+            return 3 * d0
+        return e
+    m[0] = end(h[0], h[1], d[0], d[1])
+    m[-1] = end(h[-1], h[-2], d[-1], d[-2])
+    i = np.clip(np.searchsorted(xk, xq) - 1, 0, n - 2)
+    t = (np.clip(xq, xk[0], xk[-1]) - xk[i]) / h[i]
+    h00, h10 = 2 * t ** 3 - 3 * t ** 2 + 1, t ** 3 - 2 * t ** 2 + t
+    h01, h11 = -2 * t ** 3 + 3 * t ** 2, t ** 3 - t ** 2
+    return h00 * yk[i] + h10 * h[i] * m[i] + h01 * yk[i + 1] + h11 * h[i] * m[i + 1]
+
+
 def min_dist(A, B):
     """Minimum distance between two 2-D point sets -> (d, pointA, pointB)."""
     A = np.asarray(A)
@@ -578,6 +612,28 @@ class WingModel:
                 sec.z_le + frac * sec.chord * math.sin(a))
 
     @staticmethod
+    def curl_xyz(sec: Section, y: float, X, Z):
+        """Section-plane points (X, Z) at plane y -> 3-D (x, y_unsigned, z) with the section's curl.
+        The section rolls about the line through its leading edge parallel to X; + curl turns the
+        local span direction from outboard (+Y) towards up (+Z)."""
+        X = np.asarray(X, float)
+        Z = np.asarray(Z, float)
+        phi = math.radians(getattr(sec, "curl", 0.0))
+        zl = Z - sec.z_le
+        Y = y - zl * math.sin(phi)
+        Zc = sec.z_le + zl * math.cos(phi)
+        return np.column_stack([X, np.broadcast_to(Y, X.shape), Zc])
+
+    def section_points3d(self, ei: int, sec: Section, y: float):
+        """Element ei's profile at plane y as 3-D points (x, y_unsigned, z), curl applied."""
+        X, Z = self.section_loop(ei, sec)
+        return self.curl_xyz(sec, y, X, Z)
+
+    def chord_point3d(self, sec: Section, frac: float, y: float):
+        x, z = self.chord_point(sec, frac)
+        return self.curl_xyz(sec, y, np.array([x]), np.array([z]))[0]
+
+    @staticmethod
     def set_chord_angle(sec: Section, chord: float, angle: float, pivot_frac: float):
         px, pz = WingModel.chord_point(sec, pivot_frac)
         sec.chord = max(1.0, float(chord))
@@ -590,11 +646,11 @@ class WingModel:
     def section_at(self, ei: int, y: float, smooth: bool = False) -> Section:
         st = self.stations_sorted()
         ys = np.array([s.y for s in st])
-        if smooth and len(st) >= 3:
+        if smooth and len(st) >= 3:          # monotone - smooth without overshoot between planes
             vals = {}
             for f in fields(Section):
                 vk = [getattr(s.sections[ei], f.name) for s in st]
-                vals[f.name] = float(natural_cubic(ys, vk, np.array([np.clip(y, ys[0], ys[-1])]))[0])
+                vals[f.name] = float(pchip(ys, vk, np.array([np.clip(y, ys[0], ys[-1])]))[0])
             return Section(**vals)
         if y <= ys[0]:
             return copy.deepcopy(st[0].sections[ei])
@@ -734,10 +790,43 @@ class WingModel:
             e.camber_scale, e.thickness_scale = m.camber_scale, m.thickness_scale
         self.reinterpolate_intermediates()
 
+    # ---------------- tip curl ----------------
+    def apply_tip_curl(self, eis, y_start: float, angle: float, n_planes: int = 4):
+        """Curl elements eis along a circular arc from y_start to the endplate plane.
+        angle (deg): + bends the span up (flap tips into the endplate), - bends it down (tip lip).
+        Planes are added at equal angle steps; the leading edge follows the arc
+        (y = y_start + R sin(theta), z rises by R (1 - cos(theta))) and every section is rolled
+        by theta about its leading edge."""
+        end = self.end()
+        y_end = end.y
+        if not (self.mid().y <= y_start < y_end - 1.0):
+            raise ValueError(f"Curl start must lie between the midplane ({self.mid().y:.0f}) and "
+                             f"the endplate plane ({y_end:.0f})")
+        a = abs(float(angle))
+        if a < 0.5 or a > 90.0:
+            raise ValueError("Curl angle must be between 0.5 and 90 degrees (+ up, - down)")
+        n = max(1, int(n_planes))
+        R = (y_end - y_start) / math.sin(math.radians(a))
+        sgn = 1.0 if angle > 0 else -1.0
+        targets = [y_start] + [y_start + R * math.sin(math.radians(a * k / n)) for k in range(1, n)]
+        for yt in targets:
+            if all(abs(st.y - yt) > 0.5 for st in self.stations) and y_start - 1e-9 <= yt < y_end:
+                if yt > self.mid().y:
+                    self.add_station(round(yt, 3), name=f"Curl_Y{int(round(yt))}")
+        for st in self.stations:
+            if st.y < y_start - 1e-9:
+                continue
+            th = math.asin(min(1.0, max(0.0, (st.y - y_start) / R)))
+            for ei in eis:
+                sec = st.sections[ei]
+                sec.z_le += sgn * R * (1.0 - math.cos(th))
+                sec.curl = sgn * math.degrees(th)
+        return R
+
     # ---------------- ride height ----------------
     def lowest_element_z(self, st: Station | None = None):
         sts = [st] if st else self.stations
-        return min(float(self.section_loop(ei, s.sections[ei])[1].min())
+        return min(float(self.section_points3d(ei, s.sections[ei], s.y)[:, 2].min())
                    for s in sts for ei in range(self.n_elem()))
 
     def set_ride_height(self, rh: float):
@@ -758,9 +847,9 @@ class WingModel:
         end = self.end()
         xs, zs = [], []
         for ei in range(self.n_elem()):
-            X, Z = self.section_loop(ei, end.sections[ei])
-            xs.append(X)
-            zs.append(Z)
+            P = self.section_points3d(ei, end.sections[ei], end.y)
+            xs.append(P[:, 0])
+            zs.append(P[:, 2])
         xs = np.concatenate(xs)
         zs = np.concatenate(zs)
         h = max(zs.max() + ep.margin_top - ep.z_bottom, 20.0)
@@ -892,9 +981,9 @@ class WingModel:
             sec = end.sections[ei]
             g = []
             for fr in (0.0, 1.0):
-                x, z = self.chord_point(sec, fr)
+                x, yy, z = self.chord_point3d(sec, fr, end.y)
                 yi, _ = self.endplate_faces_at(np.array([x]), np.array([z]))
-                g.append(float(yi[0] - end.y))
+                g.append(float(yi[0] - yy))
             out.append((e.name, g[0], g[1]))
         return out
 
@@ -905,11 +994,22 @@ class WingModel:
             return None
         end = self.end()
         far = end.y
+        shift = 0.0
         for ei in range(self.n_elem()):
-            X, Z = self.section_loop(ei, end.sections[ei])
-            yi, _ = self.endplate_faces_at(X, Z)
-            far = max(far, float(yi.max()))
-        return far + ep.tip_margin
+            P = self.section_points3d(ei, end.sections[ei], end.y)
+            yi, _ = self.endplate_faces_at(P[:, 0], P[:, 2])
+            shift = max(shift, float((yi - P[:, 1]).max()))
+        return end.y + max(shift, 0.0) + ep.tip_margin
+
+    def tip_extension_points(self, ei: int):
+        """Element ei's tip-extension profile: the (curled) endplate-plane profile moved outboard."""
+        ye = self.tip_extension_y()
+        if ye is None:
+            return None
+        end = self.end()
+        P = self.section_points3d(ei, end.sections[ei], end.y)
+        P[:, 1] += ye - end.y
+        return P
 
     def footplate_outline(self, spacing=4.0):
         """Footplate outline in (x, y_unsigned) coordinates - follows the endplate's plan shape."""
@@ -950,21 +1050,20 @@ class WingModel:
         if densify is None:
             densify = int(s.path_densify)
         sts = [self.mid(), self.end()] if straight else self.stations_sorted()
-        P = np.array([[*self.chord_point(st.sections[ei], frac), st.y] for st in sts])  # x, z, y
+        pts = np.array([self.chord_point3d(st.sections[ei], frac, st.y) for st in sts])
         if with_ext:
             ye = self.tip_extension_y()
-            if ye is not None and ye > P[-1, 2] + 0.01:
-                P = np.vstack([P, [P[-1, 0], P[-1, 1], ye]])
-        pts = np.column_stack([P[:, 0], P[:, 2], P[:, 1]])
+            if ye is not None:
+                last = pts[-1].copy()
+                last[1] += ye - self.end().y
+                pts = np.vstack([pts, last])
         if densify and densify > len(pts):
-            yq = np.linspace(pts[0, 1], pts[-1, 1], densify)
+            t = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+            tq = np.linspace(0.0, t[-1], densify)
             if len(pts) >= 3:
-                xq = natural_cubic(pts[:, 1], pts[:, 0], yq)
-                zq = natural_cubic(pts[:, 1], pts[:, 2], yq)
+                pts = np.column_stack([natural_cubic(t, pts[:, k], tq) for k in range(3)])
             else:
-                xq = np.interp(yq, pts[:, 1], pts[:, 0])
-                zq = np.interp(yq, pts[:, 1], pts[:, 2])
-            pts = np.column_stack([xq, yq, zq])
+                pts = np.column_stack([np.interp(tq, t, pts[:, k]) for k in range(3)])
         return pts
 
     # ---------------- checks ----------------
@@ -975,7 +1074,8 @@ class WingModel:
             sec = st.sections[ei]
             tx, tz = self.chord_point(sec, 1.0)
             lines.append(f"{self.elements[ei].name}: c={sec.chord:.1f}  a={sec.angle:.2f} deg  "
-                         f"LE=({sec.x_le:.1f}, {sec.z_le:.1f})  TE=({tx:.1f}, {tz:.1f})")
+                         f"LE=({sec.x_le:.1f}, {sec.z_le:.1f})  TE=({tx:.1f}, {tz:.1f})"
+                         + (f"  curl={sec.curl:+.1f} deg" if abs(getattr(sec, "curl", 0.0)) > 1e-6 else ""))
         for ei in range(1, self.n_elem()):
             d, _, _ = min_dist(loops[ei - 1], loops[ei])
             inter = loops_intersect(loops[ei - 1], loops[ei])
@@ -985,8 +1085,10 @@ class WingModel:
             msg += "INTERSECTING!" if inter else f"{d:.2f} mm"
             msg += f"   overlap {ov:.1f} mm"
             lines.append(msg)
-        lo = min(float(l[:, 1].min()) for l in loops)
+        lo = min(float(self.section_points3d(ei, st.sections[ei], st.y)[:, 2].min()) for ei in range(self.n_elem()))
         lines.append(f"Lowest element point on this plane: Z = {lo:.1f} mm")
+        if any(abs(getattr(sc, "curl", 0.0)) > 1e-6 for sc in st.sections):
+            lines.append("(curled sections: gaps above are measured in each section's own plane)")
         lo_all = self.lowest_element_z()
         mc = self.settings.min_clearance
         lines.append(f"Lowest element point (all planes): Z = {lo_all:.1f} mm"
@@ -1038,8 +1140,7 @@ class WingModel:
         pts = []
         for st in self.stations:
             for ei in range(self.n_elem()):
-                X, Z = self.section_loop(ei, st.sections[ei])
-                pts.append(np.column_stack([X, np.full_like(X, st.y), Z]))
+                pts.append(self.section_points3d(ei, st.sections[ei], st.y))
         if self.endplate.enabled:
             ol = self.endplate_outline()
             yi, yo = self.endplate_faces_at(ol[:, 0], ol[:, 1])
@@ -1136,9 +1237,8 @@ class WingModel:
         if o["profiles"]:
             for si, st in enumerate(sts):
                 for ei, e in enumerate(self.elements):
-                    X, Z = self.section_loop(ei, st.sections[ei])
-                    pts = np.column_stack([X, np.full_like(X, st.y), Z])
-                    sharp = np.hypot(X[0] - X[-1], Z[0] - Z[-1]) < 1e-6
+                    pts = self.section_points3d(ei, st.sections[ei], st.y)
+                    sharp = np.linalg.norm(pts[0] - pts[-1]) < 1e-6
                     if sharp:
                         pts = pts[:-1]
                     write(os.path.join("profiles", f"P{si:02d}_{safe_name(st.name)}_E{ei+1}_{safe_name(e.name)}.txt"),
@@ -1147,9 +1247,8 @@ class WingModel:
             if ye is not None:
                 end = self.end()
                 for ei, e in enumerate(self.elements):
-                    X, Z = self.section_loop(ei, end.sections[ei])
-                    pts = np.column_stack([X, np.full_like(X, ye), Z])
-                    sharp = np.hypot(X[0] - X[-1], Z[0] - Z[-1]) < 1e-6
+                    pts = self.tip_extension_points(ei)
+                    sharp = np.linalg.norm(pts[0] - pts[-1]) < 1e-6
                     if sharp:
                         pts = pts[:-1]
                     write(os.path.join("profiles", f"P{len(sts):02d}_TipExtension_E{ei+1}_{safe_name(e.name)}.txt"),

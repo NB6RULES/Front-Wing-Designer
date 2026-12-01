@@ -189,9 +189,11 @@ def _signed_volume(sections, nseg):
     return vol / 6.0
 
 
-def build_body(w: StepWriter, name, sections):
+def build_body(w: StepWriter, name, sections, cap_grids=None):
     """sections: K sections, each a list of S segments (arrays m_s x 3, all sections alike);
-    segment s ends where s+1 starts, the last ends where the first starts. Returns the brep id."""
+    segment s ends where s+1 starts, the last ends where the first starts. Returns the brep id.
+    cap_grids: optional {0: grid, K-1: grid} (nu x nv x 3) -> that cap is a B-spline surface
+    through the grid instead of a plane (the section's edges must lie on it)."""
     K, S = len(sections), len(sections[0])
     flip = _signed_volume(sections, S) < 0
     surfs = [Surface([sections[k][s] for k in range(K)]) for s in range(S)]
@@ -235,7 +237,14 @@ def build_body(w: StepWriter, name, sections):
         if not fwd:
             pts = pts[::-1]
         normal = _newell(pts)
-        faces.append(face(loop, w.plane(pts.mean(axis=0), normal), True))
+        if cap_grids and kk in cap_grids:
+            G = np.asarray(cap_grids[kk], float)
+            cs = Surface(G)
+            i, j = G.shape[0] // 2, G.shape[1] // 2
+            nat = np.cross(G[i, j + 1] - G[i, j - 1], G[i + 1, j] - G[i - 1, j])   # ~ Su x Sv
+            faces.append(face(loop, w.bsurface(cs), bool(np.dot(nat, normal) > 0)))
+        else:
+            faces.append(face(loop, w.plane(pts.mean(axis=0), normal), True))
     shell = w.add(f"CLOSED_SHELL('',({','.join('#' + str(f) for f in faces)}))")
     return w.add(f"MANIFOLD_SOLID_BREP('{name}',#{shell})")
 
@@ -266,10 +275,49 @@ def _split_at_corners(loop, angle_deg=25.0):
     return segs, idx
 
 
+def _outline_pieces(verts, r, n_arc=11):
+    """Rounded polygon split into its real pieces: straight edges and corner arcs (2-D)."""
+    V = np.asarray(verts, float)
+    N = len(V)
+    corners = []                                  # per vertex: (tangent-in, arc points, tangent-out)
+    for i in range(N):
+        p0, p1, p2 = V[i - 1], V[i], V[(i + 1) % N]
+        v1, v2 = p0 - p1, p2 - p1
+        l1, l2 = np.linalg.norm(v1), np.linalg.norm(v2)
+        u1, u2 = v1 / l1, v2 / l2
+        ang = math.acos(float(np.clip(np.dot(u1, u2), -1, 1)))
+        if r <= 0 or ang < 1e-3 or abs(ang - math.pi) < 1e-3:
+            corners.append((p1, None, p1))
+            continue
+        d = min(r / math.tan(ang / 2), 0.45 * l1, 0.45 * l2)
+        rr = d * math.tan(ang / 2)
+        t1, t2 = p1 + u1 * d, p1 + u2 * d
+        bis = (u1 + u2) / np.linalg.norm(u1 + u2)
+        cen = p1 + bis * (rr / math.sin(ang / 2))
+        a1 = math.atan2(t1[1] - cen[1], t1[0] - cen[0])
+        a2 = math.atan2(t2[1] - cen[1], t2[0] - cen[0])
+        da = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
+        arc = np.array([cen + rr * np.array([math.cos(a1 + da * k / (n_arc - 1)),
+                                               math.sin(a1 + da * k / (n_arc - 1))]) for k in range(n_arc)])
+        corners.append((t1, arc, t2))
+    pieces = []
+    for i in range(N):
+        _, arc, t_out = corners[i]
+        if arc is not None:
+            pieces.append(("arc", arc))
+        t_in_next = corners[(i + 1) % N][0]
+        if np.linalg.norm(t_in_next - t_out) > 1e-6:
+            pieces.append(("line", np.array([t_out, t_in_next])))
+    return pieces
+
+
 def _resample(seg, m):
     t = _chord_params(seg)
     tq = np.linspace(0, 1, m)
     return np.column_stack([np.interp(tq, t, seg[:, k]) for k in range(seg.shape[1])])
+
+
+SPAN_STEP = 20.0     # mm between generated sections along the span
 
 
 def wing_bodies(model, both_sides=False, min_te=0.1):
@@ -299,14 +347,21 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
         saved = m.elements[ei]
         m.elements[ei] = e2
         try:
-            raw = [(st.y, st.sections[ei]) for st in sts]
-            if ye is not None:
-                raw.append((ye, m.end().sections[ei]))
-            secs = []
-            for y, sec in raw:
-                X, Z = m.section_loop(ei, sec)
-                P = car(np.column_stack([X, np.full_like(X, y), Z]))
-                secs.append([P, np.vstack([P[-1], P[0]])])          # aerofoil curve + TE line
+            def sec_of(P3):
+                P = car(P3)
+                return [P, np.vstack([P[-1], P[0]])]                 # aerofoil curve + TE line
+            # true aerofoil sections every <= SPAN_STEP mm: section PARAMETERS are interpolated
+            # (monotone, no overshoot) instead of point positions, so thin trailing edges and
+            # curled tips can never fold through themselves
+            ys = []
+            for a_, b_ in zip(sts, sts[1:]):
+                k = max(1, int(math.ceil((b_.y - a_.y) / SPAN_STEP)))
+                ys.extend(np.linspace(a_.y, b_.y, k, endpoint=False))
+            ys.append(sts[-1].y)
+            secs = [sec_of(m.section_points3d(ei, m.section_at(ei, y, smooth=True), y)) for y in ys]
+            # tip extension = its own straight (ruled) body: a curled tip turns sharply into it,
+            # which a smooth spanwise loft cannot follow without folding
+            ext = [secs[-1], sec_of(m.tip_extension_points(ei))] if ye is not None else None
         finally:
             m.elements[ei] = saved
         if both_sides:
@@ -317,50 +372,80 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
             else:
                 bodies.append((e.name + "_R" if sign > 0 else e.name + "_L", secs))
                 bodies.append((e.name + "_L" if sign > 0 else e.name + "_R", list(reversed(mir))))
+            if ext:
+                bodies.append((e.name + "_tip", ext))
+                bodies.append((e.name + "_tip_2", [[mirror(seg) for seg in sec] for sec in ext]))
         else:
             bodies.append((e.name, secs))
+            if ext:
+                bodies.append((e.name + "_tip", ext))
 
     ep = m.endplate
     if ep.enabled:
         v = m.endplate_vertices()
-        zb, zt = float(v[:, 1].min()), float(v[:, 1].max())
-        nz, nx = 26, 40
-        zs = zb + (zt - zb) * 0.5 * (1 - np.cos(np.linspace(0, np.pi, nz)))
-        secs = []
-        for z in zs:
-            span = m.endplate_x_span(min(max(z, zb + 1e-6), zt - 1e-6))
-            if span is None:
-                continue
-            xs = span[0] + (span[1] - span[0]) * 0.5 * (1 - np.cos(np.linspace(0, np.pi, nx)))
-            zz = np.full_like(xs, z)
-            yi, yo = m.endplate_faces_at(xs, zz)
-            inner = car(np.column_stack([xs, yi, zz]))[::-1]         # rear -> front
-            outer = car(np.column_stack([xs, yo, zz]))               # front -> rear
-            secs.append([inner, np.vstack([inner[-1], outer[0]]), outer, np.vstack([outer[-1], inner[0]])])
-        if len(secs) >= 2:
-            bodies.append(("Endplate", secs))
-            if both_sides:
-                bodies.append(("Endplate_2", [[mirror(sg) for sg in sec] for sec in secs]))
+        zb = float(v[:, 1].min())
+        ol = m.endplate_outline(spacing=3.0)                      # rounded outline in (x, z)
+        flat = m.endplate_is_flat()
+        segs2d = []
+        for kind, pts in _outline_pieces(v, ep.corner_r):
+            if kind == "line" and not flat:                       # straight in side view, curved in 3-D
+                L = float(np.linalg.norm(pts[1] - pts[0]))
+                n = max(4, min(40, int(L / 8.0) + 2))
+                pts = np.column_stack([np.linspace(pts[0, 0], pts[1, 0], n), np.linspace(pts[0, 1], pts[1, 1], n)])
+            segs2d.append(pts)
+        inner_secs, outer_secs = [], []
+        for sg in segs2d:
+            yi, yo = m.endplate_faces_at(sg[:, 0], sg[:, 1])
+            inner_secs.append(car(np.column_stack([sg[:, 0], yi, sg[:, 1]])))
+            outer_secs.append(car(np.column_stack([sg[:, 0], yo, sg[:, 1]])))
+        secs = [inner_secs, outer_secs]                           # ruled wall through the thickness
+        caps = None
+        if not m.endplate_is_flat():                              # curved faces: B-spline caps
+            xs = np.linspace(ol[:, 0].min() - 6, ol[:, 0].max() + 6, 28)
+            zs = np.linspace(ol[:, 1].min() - 6, ol[:, 1].max() + 6, 22)
+            X, Z = np.meshgrid(xs, zs)
+            Yi, Yo = m.endplate_faces_at(X, Z)
+            gi = car(np.column_stack([X.ravel(), Yi.ravel(), Z.ravel()])).reshape(len(zs), len(xs), 3)
+            go = car(np.column_stack([X.ravel(), Yo.ravel(), Z.ravel()])).reshape(len(zs), len(xs), 3)
+            caps = {0: gi, 1: go}
+        bodies.append(("Endplate", secs, caps))
+        if both_sides:
+            mc = {k: np.apply_along_axis(lambda p: mirror(p[None, :])[0], 2, g) for k, g in caps.items()} \
+                if caps else None
+            bodies.append(("Endplate_2", [[mirror(sg) for sg in sec] for sec in secs], mc))
         if ep.footplate:
-            fo = m.footplate_outline(spacing=3.0)
-            loop2 = fo
-            if _newell(np.column_stack([loop2, np.zeros(len(loop2))]))[2] < 0:
-                loop2 = loop2[::-1]
-            segs, _ = _split_at_corners(loop2)
-            segs = [_resample(sg, max(2, min(60, len(sg)))) if len(sg) > 2 else sg for sg in segs]
+            vv = m.endplate_vertices()
+            x0 = vv[:, 0].min() + ep.fp_inset_front
+            x1 = vv[:, 0].max() - ep.fp_inset_rear
+            if m.endplate_is_flat():                    # rectangle: straight edges + exact corner arcs
+                y_in, y_out = m.endplate_faces_y()
+                y0, y1 = max(0.0, y_in - ep.fp_inboard), y_out + ep.fp_outboard
+                rect = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float)
+                r = min(ep.corner_r, 0.45 * (y1 - y0), 0.45 * (x1 - x0))
+                segs = [pts for _, pts in _outline_pieces(rect, r)]
+            else:                                       # follows the curved plate: 2 curved sides, 2 lines
+                xs = np.linspace(x0, x1, 24)
+                yi, yo = m.endplate_faces_at(xs, np.full_like(xs, zb))
+                inner = np.column_stack([xs, np.maximum(0.0, yi - ep.fp_inboard)])
+                outer = np.column_stack([xs, yo + ep.fp_outboard])
+                segs = [inner, np.array([inner[-1], outer[-1]]), outer[::-1], np.array([outer[0], inner[0]])]
+            if _newell(np.column_stack([np.vstack([sg[:-1] for sg in segs]),
+                                        np.zeros(sum(len(sg) - 1 for sg in segs))]))[2] < 0:
+                segs = [sg[::-1] for sg in reversed(segs)]
             fsecs = []
             for z in (zb, zb + ep.fp_thickness):
                 fsecs.append([car(np.column_stack([sg[:, 0], sg[:, 1], np.full(len(sg), z)])) for sg in segs])
             bodies.append(("Footplate", fsecs))
             if both_sides:
                 bodies.append(("Footplate_2", [[mirror(sg) for sg in sec] for sec in fsecs]))
+    bodies = [b if len(b) == 3 else (b[0], b[1], None) for b in bodies]
     return bodies, notes
 
 
 def export_step(model, path, both_sides=False):
     bodies, notes = wing_bodies(model, both_sides)
     w = StepWriter()
-    breps = [build_body(w, name, secs) for name, secs in bodies]
+    breps = [build_body(w, name, secs, caps) for name, secs, caps in bodies]
     ctx_len = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
     ctx_ang = w.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
     ctx_sol = w.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )")
