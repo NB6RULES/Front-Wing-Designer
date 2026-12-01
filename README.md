@@ -1,4 +1,6 @@
-# Front Wing Designer
+<p align="center"><img src="assets/icon.png" width="128" alt="Front Wing Designer logo"></p>
+
+<h1 align="center">Front Wing Designer</h1>
 
 <p align="center">
   <a href="https://github.com/NB6RULES/Front-Wing-Designer/releases/latest/download/FrontWingDesigner.exe">

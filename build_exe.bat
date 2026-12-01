@@ -47,7 +47,7 @@ echo Installing numpy, matplotlib, pillow, pyinstaller...
 echo Building FrontWingDesigner.exe ...
 "%VPY%" -m PyInstaller --noconfirm --onefile --windowed --name FrontWingDesigner ^
     --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder ^
-    --collect-all tkinterdnd2 wing_designer.py || goto :fail
+    --collect-all tkinterdnd2 --icon assets\icon.ico wing_designer.py || goto :fail
 
 copy /y "dist\FrontWingDesigner.exe" "FrontWingDesigner.exe" >nul
 echo.
@@ -62,6 +62,6 @@ echo.
 echo  Build failed - scroll up for the error.
 echo  Fallback: open "Anaconda Prompt", cd to this folder and run
 echo     pip install pyinstaller
-echo     pyinstaller --onefile --windowed --name FrontWingDesigner --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder --collect-all tkinterdnd2 wing_designer.py
+echo     pyinstaller --onefile --windowed --name FrontWingDesigner --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder --collect-all tkinterdnd2 --icon assets\icon.ico wing_designer.py
 pause
 exit /b 1

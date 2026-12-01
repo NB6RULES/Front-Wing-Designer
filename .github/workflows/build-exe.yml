@@ -41,6 +41,7 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --name FrontWingDesigner
           --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder
           --collect-all tkinterdnd2
+          --icon assets/icon.ico
           wing_designer.py
 
       - uses: actions/upload-artifact@v4

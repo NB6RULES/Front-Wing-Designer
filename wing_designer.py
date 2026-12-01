@@ -107,6 +107,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP} v{VERSION}")
+        self._set_app_icon()
         self.geometry("1500x900")
         self.minsize(1100, 700)
 
@@ -146,6 +147,15 @@ class App(tk.Tk):
         updater.cleanup_old()
         if self._upd_cfg.get("auto_check", True):
             self.after(2500, lambda: self.check_updates(silent=True))
+
+    def _set_app_icon(self):
+        """Window / taskbar icon (embedded PNGs - also used by every dialog window)."""
+        try:
+            import icon_data
+            self._icons = [tk.PhotoImage(data=icon_data.ICONS[s]) for s in sorted(icon_data.ICONS, reverse=True)]
+            self.iconphoto(True, *self._icons)
+        except Exception as ex:  # noqa
+            print("icon not set:", ex)
 
     # ================================================================ menu
     def _build_menu(self):
@@ -2353,6 +2363,11 @@ def main():
         try:  # crisp text on high-DPI Windows laptops
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        try:  # own taskbar identity -> our icon, not the Python one
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NB6RULES.FrontWingDesigner")
         except Exception:
             pass
     app = App()
