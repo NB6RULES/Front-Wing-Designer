@@ -105,11 +105,8 @@ Sub main()
             SafeName curveFeat, IIf(IsProfile(files(i)), base & "_c", base)
             If MAKE_PROFILE_SKETCHES And IsProfile(files(i)) Then
                 msg = MakeProfileSketch(curveFeat, fp, base)
-                If msg = "" Then
-                    nSk = nSk + 1
-                Else
-                    warn = warn & base & ": " & msg & vbCrLf
-                End If
+                If msg = "" Or Left(msg, 5) = "note:" Then nSk = nSk + 1
+                If msg <> "" Then warn = warn & base & ": " & Replace(msg, "note: ", "") & vbCrLf
             End If
         Else
             failed = failed & files(i) & vbCrLf
@@ -214,17 +211,9 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
         MakeProfileSketch = "sketch could not be opened on " & plFeat.Name
         Exit Function
     End If
-    ' the profile must lie in the sketch plane (sketch Z = 0), otherwise stop
-    Dim q As Variant
-    q = ToSketch(sk, px(i2), py(i2), pz(i2))
-    If Abs(CDbl(q(2))) > 0.00001 Then
-        CloseSketch
-        MakeProfileSketch = "sketch did not open on " & plFeat.Name & " - skipped"
-        Exit Function
-    End If
 
     ' --- Convert Entities of the curve (fallback: spline through the points)
-    Dim before As Long, ok As Boolean
+    Dim before As Long, ok As Boolean, note As String
     before = SegCount(sk)
     swModel.ClearSelection2 True
     curveFeat.Select2 False, 0
@@ -244,24 +233,40 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
             arr(3 * k) = CDbl(s(0)): arr(3 * k + 1) = CDbl(s(1)): arr(3 * k + 2) = 0#
         Next k
         skm.CreateSpline2 (arr), False
-        MakeProfileSketch = "Convert Entities refused - spline drawn from the points instead"
+        note = note & " Convert Entities refused - spline drawn from the points instead."
     End If
 
-    ' --- closing line across a blunt trailing edge, in THIS sketch, snapped to the spline ends
+    ' --- closing line across a blunt trailing edge, built from the spline's own end points
+    '     (sketch coordinates straight from the sketch - no model/sketch transform involved)
     If CLOSE_TRAILING_EDGE Then
         Dim gap As Double
         gap = Sqr((px(0) - px(n - 1)) ^ 2 + (py(0) - py(n - 1)) ^ 2 + (pz(0) - pz(n - 1)) ^ 2)
         If gap > 0.0000001 Then
-            Dim a As Variant, b As Variant, ax As Double, ay As Double, bx As Double, by As Double
-            a = ToSketch(sk, px(0), py(0), pz(0))
-            b = ToSketch(sk, px(n - 1), py(n - 1), pz(n - 1))
-            ax = CDbl(a(0)): ay = CDbl(a(1)): bx = CDbl(b(0)): by = CDbl(b(1))
-            SnapToSketchPoint sk, ax, ay
-            SnapToSketchPoint sk, bx, by
-            skm.CreateLine ax, ay, 0#, bx, by, 0#
-            Glue sk, ax, ay
-            Glue sk, bx, by
-            nTE = nTE + 1
+            Dim pts As Variant, i As Long, j As Long, bi As Long, bj As Long
+            Dim dd As Double, er As Double, bestEr As Double
+            pts = sk.GetSketchPoints2
+            bi = -1: bj = -1: bestEr = 1E+30
+            If Not IsEmpty(pts) Then
+                For i = 0 To UBound(pts) - 1
+                    For j = i + 1 To UBound(pts)
+                        dd = Sqr((pts(i).X - pts(j).X) ^ 2 + (pts(i).Y - pts(j).Y) ^ 2)
+                        er = Abs(dd - gap)
+                        If er < bestEr Then
+                            bestEr = er: bi = i: bj = j
+                        End If
+                    Next j
+                Next i
+            End If
+            If bi >= 0 And bestEr < 0.25 * gap + 0.00001 Then
+                Dim ax As Double, ay As Double, bx As Double, by As Double
+                ax = pts(bi).X: ay = pts(bi).Y: bx = pts(bj).X: by = pts(bj).Y
+                skm.CreateLine ax, ay, 0#, bx, by, 0#
+                Glue sk, ax, ay
+                Glue sk, bx, by
+                nTE = nTE + 1
+            Else
+                note = note & " Trailing-edge ends not found - close the TE by hand."
+            End If
         End If
     End If
 
@@ -271,23 +276,8 @@ Function MakeProfileSketch(ByVal curveFeat As Object, ByVal fp As String, ByVal 
     Set skFeat = swModel.FeatureByPositionReverse(0)
     SafeName skFeat, nm
     swModel.ClearSelection2 True
+    If note <> "" Then MakeProfileSketch = "note:" & note
 End Function
-
-' Move (x, y) onto the nearest existing sketch point (the converted spline's end)
-Sub SnapToSketchPoint(ByVal sk As Object, ByRef x As Double, ByRef y As Double)
-    Dim pts As Variant, i As Long, d As Double, best As Double, bi As Long
-    pts = sk.GetSketchPoints2
-    If IsEmpty(pts) Then Exit Sub
-    best = 1E+30: bi = -1
-    For i = 0 To UBound(pts)
-        d = (pts(i).X - x) ^ 2 + (pts(i).Y - y) ^ 2
-        If d < best Then best = d: bi = i
-    Next i
-    If bi >= 0 And best < 0.00000001 Then
-        x = pts(bi).X
-        y = pts(bi).Y
-    End If
-End Sub
 
 ' Make every sketch point lying at (x, y) coincident (joins line end to spline end)
 Sub Glue(ByVal sk As Object, ByVal x As Double, ByVal y As Double)
