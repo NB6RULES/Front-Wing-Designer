@@ -164,6 +164,7 @@ def install_and_restart(new_file: str) -> str:
         except OSError:
             os.replace(old, exe)        # roll back
             raise
+        refresh_shell_icon(exe)
         subprocess.Popen([exe], cwd=os.path.dirname(exe), env=_clean_env(), close_fds=True,
                          creationflags=_detached_flags())
         return "restarted"
@@ -189,12 +190,34 @@ def install_and_restart(new_file: str) -> str:
         return "scheduled"
 
 
-def cleanup_old():
-    if not is_frozen():
+def refresh_shell_icon(path=None):
+    """Ask Windows Explorer to drop its cached icon (after the EXE was replaced in place)."""
+    if os.name != "nt":
         return
+    try:
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        if path:
+            # SHCNE_UPDATEITEM (0x2000) with SHCNF_PATHW (0x0005)
+            shell32.SHChangeNotify(0x00002000, 0x0005, ctypes.c_wchar_p(path), None)
+        # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0) - Explorer refreshes icons
+        shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
+def cleanup_old():
+    """Remove leftovers of a previous update; returns True if we were just updated."""
+    if not is_frozen():
+        return False
     exe = os.path.abspath(sys.executable)
+    updated = False
     for f in glob.glob(exe + "*.old") + glob.glob(exe + ".download.part"):
         try:
             os.remove(f)
+            updated = updated or f.endswith(".old")
         except OSError:
             pass
+    if updated:
+        refresh_shell_icon(exe)
+    return updated
