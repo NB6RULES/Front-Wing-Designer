@@ -1272,13 +1272,19 @@ def _no_window():
     return {"creationflags": 0x08000000} if is_windows() else {}
 
 
+def _quiet():
+    """For commands whose output is not needed. The windowed EXE has no console, so every handle is
+    redirected explicitly (an inherited, invalid handle makes subprocess fail on Windows)."""
+    return {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, **_no_window()}
+
+
 def list_distros():
     exe = wsl_exe()
     if not exe:
         return []
     try:
         out = subprocess.run([exe, "-l", "-q"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
-                             **_no_window()).stdout
+                             stdin=subprocess.DEVNULL, **_no_window()).stdout
     except Exception:  # noqa
         return []
     txt = out.decode("utf-16le", errors="ignore") if out[:2] != b"" and b"\x00" in out[:4] else out.decode(errors="ignore")
@@ -1334,7 +1340,7 @@ def probe(distro=""):
         return {"error": "WSL is not installed"}
     try:
         r = subprocess.run(wsl_cmd(distro, PROBE_SCRIPT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=90, **_no_window())
+                           stdin=subprocess.DEVNULL, timeout=90, **_no_window())
     except subprocess.TimeoutExpired:
         return {"error": "WSL did not answer (is the distro installed and set up?)"}
     except Exception as ex:  # noqa
@@ -1363,7 +1369,7 @@ def open_install_console(distro=""):
 def install_wsl_elevated():
     """Ask Windows (UAC) to install WSL with Ubuntu. A restart is usually needed afterwards."""
     subprocess.Popen(["powershell", "-NoProfile", "-Command",
-                      "Start-Process wsl -ArgumentList '--install -d Ubuntu' -Verb RunAs"], **_no_window())
+                      "Start-Process wsl -ArgumentList '--install -d Ubuntu' -Verb RunAs"], **_quiet())
 
 
 class Runner:
@@ -1406,7 +1412,7 @@ class Runner:
         cmd = wsl_cmd(self.distro, f'sed -i "s/^stopAt .*/stopAt writeNow;/" "$HOME/FrontWingDesigner_CFD/{name}/system/controlDict" '
                                    f'2>/dev/null; for d in "$HOME/FrontWingDesigner_CFD/{name}"/processor*; do :; done')
         try:
-            subprocess.run(cmd, timeout=30, **_no_window())
+            subprocess.run(cmd, timeout=30, **_quiet())
         except Exception:  # noqa
             pass
 
@@ -1414,7 +1420,7 @@ class Runner:
         name = os.path.basename(os.path.normpath(self.case_dir))
         cmd = wsl_cmd(self.distro, f'pkill -f "FrontWingDesigner_CFD/{name}" ; pkill -f "Allrun.fwd"')
         try:
-            subprocess.run(cmd, timeout=30, **_no_window())
+            subprocess.run(cmd, timeout=30, **_quiet())
         except Exception:  # noqa
             pass
         try:
