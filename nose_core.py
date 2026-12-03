@@ -62,6 +62,7 @@ class NoseCone:
     section_morph: float = 1.5          # > 1 keeps the chassis section shape further forward
     profile: list = field(default_factory=list)   # [[y, z], ...] chassis front outline (mm), as imported
     profile_name: str = ""
+    profile_rotate: float = 0.0         # deg, anticlockwise (front view) - turns a sideways / upside-down drawing
 
 
 @dataclass
@@ -89,6 +90,20 @@ class NoseSettings:
 
 
 # ============================================================================ shape helpers
+def rotate_outline(P, deg):
+    """Turn an outline anticlockwise (front view: Y right, Z up) about the centre of its bounding box."""
+    P = np.asarray(P, float)
+    if not deg or abs(deg % 360.0) < 1e-12:
+        return P
+    a = np.radians(deg)
+    c = 0.5 * (P.min(axis=0) + P.max(axis=0))
+    ca, sa = np.cos(a), np.sin(a)
+    if abs(deg % 90.0) < 1e-9:                  # keep right-angle turns exact
+        ca, sa = round(ca), round(sa)
+    R = np.array([[ca, -sa], [sa, ca]])
+    return (P - c) @ R.T + c
+
+
 def default_profile(width=320.0, height=280.0, n=160):
     """A generic single-seater chassis front: rounded top, flatter wider bottom."""
     t = np.linspace(0.0, 2 * np.pi, n, endpoint=False)
@@ -279,7 +294,24 @@ class NoseModel:
     # ---------------- chassis profile ----------------
     def raw_profile(self):
         P = np.asarray(self.nose.profile, float) if len(self.nose.profile) >= 3 else default_profile()
-        return P
+        return rotate_outline(P, self.nose.profile_rotate)
+
+    def rotate_profile(self, deg=None, add=None):
+        """Set (deg) or add to (add) the profile rotation; checks the turned outline is still usable."""
+        old = self.nose.profile_rotate
+        new = float(deg) if deg is not None else old + float(add or 0.0)
+        new = (new + 180.0) % 360.0 - 180.0
+        if abs(abs(new) - 180.0) < 1e-9:
+            new = 180.0
+        self.nose.profile_rotate = round(new, 4)
+        self._cache.clear()
+        try:
+            quarter_loop(self.bulk_outline(), 8)
+        except Exception:
+            self.nose.profile_rotate = old
+            self._cache.clear()
+            raise
+        return self.nose.profile_rotate
 
     def bulk_outline(self):
         """Chassis front outline in nose coordinates (y centred, z above ground)."""
@@ -291,8 +323,10 @@ class NoseModel:
         B = self.bulk_outline()
         return float(np.ptp(B[:, 0])), float(np.ptp(B[:, 1]))
 
-    def set_profile(self, P, name=""):
+    def set_profile(self, P, name="", rotate=None):
         P = np.asarray(P, float)
+        if rotate is not None:
+            self.nose.profile_rotate = float(rotate)
         self.nose.profile = [[round(float(y), 4), round(float(z), 4)] for y, z in P]
         self.nose.profile_name = name
         self._cache.clear()
@@ -301,7 +335,7 @@ class NoseModel:
     def _shapes(self):
         n = self.nose
         q = max(6, int(self.settings.n_quarter))
-        key = (json.dumps(n.profile)[:4000], len(n.profile), round(n.tip_squareness, 4), q)
+        key = (json.dumps(n.profile)[:4000], len(n.profile), round(n.profile_rotate, 4), round(n.tip_squareness, 4), q)
         if key not in self._cache:
             P = self.raw_profile()
             yc = 0.5 * (P[:, 0].min() + P[:, 0].max())

@@ -339,16 +339,17 @@ Click **Nose cone** (or **Alt+3**). The nose is built from the **front outline o
 1. **Import DXF / SVG...** – load the chassis front outline from your CAD (a DXF or SVG drawing of the bulkhead seen from the front). Lines, arcs, circles, splines and polylines all work. You can also drag the file onto the window.
 2. **Default** – go back to the built-in generic chassis outline (320 × 280 mm).
 3. **File units** (Auto, mm, cm, m, inch, px) and **Half profile** (Auto, Mirror – the file has half the outline, No – the file has the full outline): normally leave both on **Auto**. Use them if the size comes out wrong or only half of the outline was drawn.
-4. **Overall length** – nose length from the tip to the chassis front face (mm).
-5. **Parallel run at the chassis** – a straight part just in front of the chassis (mm, 0 = none).
-6. **Chassis profile bottom** (height of the chassis outline's lowest point above the ground) and **Tip height** (how high the tip is).
-7. **Apply** – saves the numbers. **Tip onto the car front point** – puts the tip exactly on the car front point used by the wings.
-8. **Shape – side and plan view** – for the **Top line (side)**, **Bottom line (side)** and **Width (plan)** choose a shape (**Smooth**, **Elliptical**, **Von Karman (Haack)**, **Power series**, **Straight (conical)**) and move the sliders:
+4. **Rotate drawing** – use this when your DXF/SVG was drawn **sideways or upside down**. Click **⟲ Turn 90° left**, **⟳ Turn 90° right** or **⇅ Upside down**, or pick 0 / 90 / 180 / -90 in the box (or type any angle, e.g. 12.5) and press **Enter**. Positive = anticlockwise, looking at the car from the front. The turn is saved in the project and used again when you re-import, and a half profile is mirrored *after* turning it upright. **Default** sets it back to 0. Check the result in the **Front view** tab.
+5. **Overall length** – nose length from the tip to the chassis front face (mm).
+6. **Parallel run at the chassis** – a straight part just in front of the chassis (mm, 0 = none).
+7. **Chassis profile bottom** (height of the chassis outline's lowest point above the ground) and **Tip height** (how high the tip is).
+8. **Apply** – saves the numbers. **Tip onto the car front point** – puts the tip exactly on the car front point used by the wings.
+9. **Shape – side and plan view** – for the **Top line (side)**, **Bottom line (side)** and **Width (plan)** choose a shape (**Smooth**, **Elliptical**, **Von Karman (Haack)**, **Power series**, **Straight (conical)**) and move the sliders:
    - **Tip roundness** – 0 = pointed, 1 = round,
    - **Fullness** – 0 = straight run-in, 1 = fills out quickly.
    **Cross-section** (folded): **Tip section squareness** (2 = oval, 6 = almost square) and **Keep chassis shape** (how far forward the chassis shape reaches). **Checks**: length, sizes, lowest point and the gap to the front wing.
-9. **Tip handle** (orange circle in the Side view) – drag it to change the **length** and **tip height** together.
-10. **Chassis handle** (orange square) – drag it to move the chassis outline up or down.
+10. **Tip handle** (orange circle in the Side view) – drag it to change the **length** and **tip height** together.
+11. **Chassis handle** (orange square) – drag it to move the chassis outline up or down.
 
 Snap rounds to whole mm and catches the car front point; hold **Ctrl** to drag freely. **Measure** works here too. The **Front view** tab shows the nose from the front, with the chassis outline.
 

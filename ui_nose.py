@@ -64,6 +64,21 @@ class NoseUI:
         self.v_n_half = tk.StringVar(value="Auto")
         self._row(b, 2, "File units", self.v_n_units, 14, "combo", UNIT_CHOICES)
         self._row(b, 3, "Half profile", self.v_n_half, 30, "combo", HALF_CHOICES)
+        self.v_n_rot = tk.StringVar(value="0")
+        er = self._row(b, 4, "Rotate drawing", self.v_n_rot, 8, "ecombo", ["0", "90", "180", "-90"],
+                       cmd=self.nose_rotate_apply, tip="deg (anticlockwise)")
+        tip(er, "Turns the imported drawing in the front view, for files drawn sideways or upside down. "
+                "Pick 0 / 90 / 180 / -90 or type any angle and press Enter. Kept with the project and "
+                "used again when you re-import.")
+        fr = ttk.Frame(b)
+        fr.grid(row=5, column=0, columnspan=3, sticky="we", padx=4, pady=(0, 3))
+        for i, (txt, d, t) in enumerate((("\u27f2 Turn 90\u00b0 left", 90, "Turn the profile 90 deg anticlockwise"),
+                                         ("\u27f3 Turn 90\u00b0 right", -90, "Turn the profile 90 deg clockwise"),
+                                         ("\u21c5 Upside down", 180, "Turn the profile 180 deg"))):
+            w = ttk.Button(fr, text=txt, command=lambda d=d: self.nose_rotate_step(d))
+            w.grid(row=0, column=i, sticky="we", padx=2)
+            fr.columnconfigure(i, weight=1)
+            tip(w, t)
 
         b = sec("Size and position")
         self.n_vars = {}
@@ -235,6 +250,7 @@ class NoseUI:
             self.v_n_prof.set(f"{src}:  {W:.0f} wide x {H:.0f} tall")
             self.v_n_units.set(s.import_units)
             self.v_n_half.set(s.import_half)
+            self.v_n_rot.set(f"{n.profile_rotate:g}")
             self.v_n_dir.set(s.export_dir)
             self.v_n_place.set(s.place_mode)
             for k, v in self.n_pvars.items():
@@ -360,7 +376,8 @@ class NoseUI:
             return
         nm = self.project.nose
         try:
-            P, info = import_profile(path, self.v_n_units.get(), self.v_n_half.get())
+            rot = self._nose_rot_value()
+            P, info = import_profile(path, self.v_n_units.get(), self.v_n_half.get(), rot)
         except Exception as ex:  # noqa
             messagebox.showerror(self.APP, f"Could not read the profile:\n{ex}")
             traceback.print_exc()
@@ -370,7 +387,7 @@ class NoseUI:
         def f():
             nm.settings.import_units = self.v_n_units.get()
             nm.settings.import_half = self.v_n_half.get()
-            nm.set_profile(P, os.path.basename(path))
+            nm.set_profile(P, os.path.basename(path), rotate=rot)
         if self.guard(f):
             self.nose_after_edit()
             self._fit_side = True
@@ -382,8 +399,39 @@ class NoseUI:
         nm = self.project.nose
         nm.nose.profile = []
         nm.nose.profile_name = ""
+        nm.nose.profile_rotate = 0.0
         nm._cache.clear()
         self.nose_after_edit()
+
+    def _nose_rot_value(self):
+        try:
+            return float(str(self.v_n_rot.get()).replace("\u00b0", "").strip() or 0)
+        except ValueError:
+            raise ValueError("Rotate drawing must be a number of degrees, e.g. 90")
+
+    def _nose_rotate(self, deg=None, add=None):
+        nm = self.project.nose
+        self.push_undo()
+        if self.guard(lambda: nm.rotate_profile(deg=deg, add=add)):
+            self.nose_after_edit()
+            self._fit_side = True
+            self.redraw_side(fit=True)
+            W, H = nm.bulk_dims()
+            self.set_status(f"Chassis profile turned to {nm.nose.profile_rotate:g} deg - now {W:.0f} wide x {H:.0f} tall")
+        else:
+            self.v_n_rot.set(f"{self.project.nose.nose.profile_rotate:g}")
+
+    def nose_rotate_apply(self):
+        try:
+            d = self._nose_rot_value()
+        except ValueError as ex:
+            messagebox.showerror(self.APP, str(ex))
+            self.v_n_rot.set(f"{self.project.nose.nose.profile_rotate:g}")
+            return
+        self._nose_rotate(deg=d)
+
+    def nose_rotate_step(self, d):
+        self._nose_rotate(add=d)
 
     def nose_tip_to_front(self):
         self.push_undo()
