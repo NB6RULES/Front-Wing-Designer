@@ -44,6 +44,8 @@ from nose_core import nose_guide
 from ui_widgets import Collapsible, tip, check_menu, setup_styles
 from ui_nose import NoseUI
 from ui_cfd import CfdUI
+from ui_aero2d import Aero2DUI
+from ui_help import GuideWindow
 import cfd_openfoam
 import updater
 from ai_panel import AIPanel, IMAGE_EXT
@@ -114,7 +116,7 @@ def fmt(v, d=2):
 # --------------------------------------------------------------------------
 # Main application
 # --------------------------------------------------------------------------
-class App(tk.Tk, NoseUI, CfdUI):
+class App(tk.Tk, NoseUI, CfdUI, Aero2DUI):
     APP = APP
 
     def __init__(self):
@@ -151,6 +153,9 @@ class App(tk.Tk, NoseUI, CfdUI):
         for i, (key, _) in enumerate(PART_MODES):
             self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, k=key: self.set_part(k))
         self.bind_all("<Control-i>", lambda e: (self.v_ai.set(not self.v_ai.get()), self.toggle_ai(), "break")[2])
+        self.bind_all("<F1>", lambda e: self.open_guide())
+        self.bind_all("<KeyPress-m>", self._key_measure)
+        self.bind_all("<Control-g>", lambda e: (self.focus_gap(), "break")[1])
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._setup_drag_drop()
         # ---- updates
@@ -193,6 +198,7 @@ class App(tk.Tk, NoseUI, CfdUI):
         em.add_command(label="Undo  (Ctrl+Z)", command=self.undo)
         em.add_command(label="Redo  (Ctrl+Y)", command=self.redo)
         em.add_separator()
+        em.add_command(label="Gap between elements...  (Ctrl+G)", command=self.focus_gap)
         em.add_command(label="Snap all flaps to their slot gaps (all planes)", command=self.snap_all_planes)
         mb.add_cascade(label="Edit", menu=em)
         vm = tk.Menu(mb, tearoff=0)
@@ -205,6 +211,8 @@ class App(tk.Tk, NoseUI, CfdUI):
         am.add_command(label="Forget saved API keys", command=self.forget_ai_keys)
         mb.add_cascade(label="AI", menu=am)
         hm = tk.Menu(mb, tearoff=0)
+        hm.add_command(label="User guide (step by step, with pictures)  (F1)", command=self.open_guide)
+        hm.add_separator()
         hm.add_command(label="Mouse & keyboard controls", command=self.show_controls)
         hm.add_command(label="SolidWorks import steps", command=self.show_sw_help)
         hm.add_separator()
@@ -232,6 +240,9 @@ class App(tk.Tk, NoseUI, CfdUI):
             rb = ttk.Radiobutton(bar, text=lab, value=key, variable=self.v_part, style="Part.Toolbutton",
                                  command=lambda: self.set_part(self.v_part.get()))
             rb.pack(side="left", padx=2)
+        bg = ttk.Button(bar, text="?  User guide", command=self.open_guide)
+        bg.pack(side="right", padx=(4, 6))
+        tip(bg, "Step-by-step guide with pictures: what every button does (F1)")
         self.v_proj_label = tk.StringVar(value="Untitled project")
         self.v_ai = getattr(self, "v_ai", None) or tk.BooleanVar(value=False)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
@@ -267,12 +278,13 @@ class App(tk.Tk, NoseUI, CfdUI):
         self._view_3d()
         self._view_plan()
         self._view_front()
+        self._view_aero2d()
         self.nb_view.bind("<<NotebookTabChanged>>", lambda e: self._on_view_tab())
         self._build_cfd_views(self.right)
 
         self.status = tk.StringVar(value="Ready")
         sb = ttk.Frame(self, relief="sunken")
-        sb.pack(fill="x", side="bottom")
+        sb.pack(fill="x", side="bottom", before=self.pw)     # before the panes: never squeezed off-screen
         ttk.Label(sb, textvariable=self.status, anchor="w").pack(side="left", fill="x", expand=True, padx=4)
         self.mouse_var = tk.StringVar(value="")
         ttk.Label(sb, textvariable=self.mouse_var, width=36, anchor="e").pack(side="right", padx=4)
@@ -367,6 +379,7 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.nb_left.pack(fill="both", expand=True)
             self.nb_view.pack(fill="both", expand=True)
             self.nb_view.hide(3)
+            self.nb_view.add(self.fr_aero)                   # un-hide the aerofoil CFD view
             self.cb_preset["values"] = self.model.presets()
             if self.v_preset.get() not in self.model.presets():
                 self.v_preset.set(self.model.presets()[1])
@@ -375,6 +388,7 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.nb_nose.pack(fill="both", expand=True)
             self.nb_view.pack(fill="both", expand=True)
             self.nb_view.add(self.fr_front)                  # un-hide the front view
+            self.nb_view.hide(self.fr_aero)
             self._side_bar_mode("nose")
         else:
             self.cfd_panel.pack(fill="both", expand=True)
@@ -396,9 +410,9 @@ class App(tk.Tk, NoseUI, CfdUI):
         if mode == "wing":
             self.fr_side_nose.pack_forget()
             self.fr_side_wing.pack(side="left", fill="x", expand=True)
-            self.lbl_side_hint.configure(text="Click = select | drag = move (Snap: flaps slide along their slot, "
-                                              "Ctrl+drag = free) | wheel = angle (Shift fine) | Ctrl+wheel = chord | "
-                                              "arrows = nudge")
+            self.lbl_side_hint.configure(text="Click = select | drag = move (Snap on: flaps keep their gap and "
+                                              "slide along the slot; Ctrl+drag = free) | wheel = angle (Shift fine) | "
+                                              "Ctrl+wheel = chord | arrows = nudge (on a flap: up/down = gap)")
         else:
             self.fr_side_wing.pack_forget()
             self.fr_side_nose.pack(side="left", fill="x", expand=True)
@@ -585,15 +599,17 @@ class App(tk.Tk, NoseUI, CfdUI):
         ttk.Button(f, text="Apply section", style="Accent.TButton", command=self.apply_section).grid(
             row=7, column=0, columnspan=3, sticky="we", padx=6, pady=4)
 
-        f = self._sec(p, "Slot gaps (Snap)", 1)
+        f = self._sec(p, "Gap between elements (per flap)", 1)
         self.fr_slots = ttk.Frame(f)
         self.fr_slots.grid(row=0, column=0, columnspan=3, sticky="we")
         self.slot_vars = []
         bt = ttk.Button(f, text="Snap all planes to these gaps", command=self.snap_all_planes)
         bt.grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=3)
         tip(bt, "Places every flap on EVERY plane at the gap / overlap shown above (this plane's values).")
-        ttk.Label(f, text="Gap = closest distance to the element in front, overlap = its TE X - this LE X. With Snap "
-                          "on, flaps keep these when anything in front of them moves, turns or changes chord.",
+        ttk.Label(f, text="Type a gap or overlap and press Enter: that flap snaps there (on every plane when "
+                          "'Apply to ALL planes' is ticked). Gap = closest distance to the element in front; overlap "
+                          "= how far this flap's leading edge sits in front of that element's trailing edge. Same "
+                          "value for every flap: use the yellow bar above the Side view.",
                   style="Hint.TLabel", wraplength=390, justify="left").grid(row=2, column=0, columnspan=3, sticky="w",
                                                                            padx=6)
 
@@ -860,38 +876,64 @@ class App(tk.Tk, NoseUI, CfdUI):
         top.pack(fill="x")
         # ---- wing bar
         self.fr_side_wing = ttk.Frame(top)
-        ttk.Label(self.fr_side_wing, text="Plane:", style="Head.TLabel").pack(side="left", padx=(6, 2))
+        r1 = ttk.Frame(self.fr_side_wing)
+        r1.pack(fill="x")
+        ttk.Label(r1, text="Plane:", style="Head.TLabel").pack(side="left", padx=(6, 2))
         self.v_side_st = tk.StringVar()
-        self.cb_side_st = ttk.Combobox(self.fr_side_wing, textvariable=self.v_side_st, width=26, state="readonly")
+        self.cb_side_st = ttk.Combobox(r1, textvariable=self.v_side_st, width=26, state="readonly")
         self.cb_side_st.pack(side="left", padx=2)
         self.cb_side_st.bind("<<ComboboxSelected>>", lambda e: self._select_station_name(self.v_side_st.get()))
-        ttk.Button(self.fr_side_wing, text="<", width=3, command=lambda: self._step_station(-1)).pack(side="left")
-        ttk.Button(self.fr_side_wing, text=">", width=3, command=lambda: self._step_station(1)).pack(side="left")
-        ttk.Separator(self.fr_side_wing, orient="vertical").pack(side="left", fill="y", padx=6)
-        self.v_snap = tk.BooleanVar(value=True)
-        cb = ttk.Checkbutton(self.fr_side_wing, text="Snap", variable=self.v_snap, command=self._on_snap_toggle)
-        cb.pack(side="left")
-        tip(cb, "Snap: flaps keep their slot gap / overlap (drag slides them along the slot), angles and chords "
-                "move in clean steps, the main element catches the clearance line. Ctrl+drag = free move.")
-        ttk.Label(self.fr_side_wing, text="gap").pack(side="left", padx=(6, 1))
-        self.v_tb_gap = tk.StringVar()
-        self.e_tb_gap = ttk.Entry(self.fr_side_wing, textvariable=self.v_tb_gap, width=6)
-        self.e_tb_gap.pack(side="left")
-        ttk.Label(self.fr_side_wing, text="overlap").pack(side="left", padx=(6, 1))
-        self.v_tb_ovl = tk.StringVar()
-        self.e_tb_ovl = ttk.Entry(self.fr_side_wing, textvariable=self.v_tb_ovl, width=6)
-        self.e_tb_ovl.pack(side="left")
-        ttk.Label(self.fr_side_wing, text="mm", style="Hint.TLabel").pack(side="left", padx=(2, 0))
-        for e in (self.e_tb_gap, self.e_tb_ovl):
-            e.bind("<Return>", lambda ev: self.set_slot(self.sel_elem, from_toolbar=True))
-            tip(e, "Slot of the SELECTED flap (behind the element in front of it). Type a value + Enter: the flap "
-                   "snaps there (all planes if 'Apply to ALL planes' is ticked in the Section tab).")
+        ttk.Button(r1, text="<", width=3, command=lambda: self._step_station(-1)).pack(side="left")
+        ttk.Button(r1, text=">", width=3, command=lambda: self._step_station(1)).pack(side="left")
         self.v_ghost = tk.BooleanVar(value=True)
         self.v_show_ep = tk.BooleanVar(value=True)
         self.v_show_gap = tk.BooleanVar(value=True)
-        check_menu(self.fr_side_wing, "Show ▾", [("Other planes (ghost)", self.v_ghost),
-                                                     ("Endplate", self.v_show_ep), ("Gap dimensions", self.v_show_gap)],
+        check_menu(r1, "Show ▾", [("Other planes (ghost)", self.v_ghost), ("Endplate", self.v_show_ep),
+                                  ("Gap dimensions", self.v_show_gap)],
                    command=lambda: self.redraw_side()).pack(side="left", padx=8)
+        ttk.Button(r1, text="Fit view", command=lambda: self.redraw_side(fit=True)).pack(side="right", padx=4)
+        self.v_measure = tk.BooleanVar(value=False)
+        cbm = ttk.Checkbutton(r1, text="Measure", variable=self.v_measure, command=self._measure_toggle,
+                              style="Toolbutton")
+        cbm.pack(side="right", padx=4)
+        tip(cbm, "Measure: shows the origin. Click a point -> its X / Y / Z distance from the origin (and in car "
+                 "coordinates). Click a second point -> the distance between the two (also across planes). (M)")
+        # ---- snap / gap bar (its own coloured row so it is easy to find)
+        self.fr_snapbar = r2 = ttk.Frame(self.fr_side_wing, style="Snap.TFrame", padding=(4, 3))
+        r2.pack(fill="x", pady=(3, 0))
+        self.v_snap = tk.BooleanVar(value=True)
+        cb = ttk.Checkbutton(r2, text="Snap to fit", variable=self.v_snap, command=self._on_snap_toggle,
+                             style="Snap.TCheckbutton")
+        cb.pack(side="left", padx=(2, 8))
+        tip(cb, "Snap ON: every flap stays exactly at its gap from the element in front of it.\n"
+                "- Drag a flap: it slides along its slot with the gap locked (left/right changes the overlap).\n"
+                "- Move, turn or resize anything in front: the flaps behind follow.\n"
+                "- Angles and chords move in clean steps; the main element catches the clearance line.\n"
+                "Hold Ctrl while dragging to move freely.")
+        ttk.Label(r2, text="Gap between elements", style="SnapHead.TLabel").pack(side="left")
+        self.v_tb_gap = tk.StringVar()
+        self.e_tb_gap = ttk.Entry(r2, textvariable=self.v_tb_gap, width=6, justify="right")
+        self.e_tb_gap.pack(side="left", padx=(4, 1))
+        ttk.Label(r2, text="mm", style="Snap.TLabel").pack(side="left")
+        ttk.Label(r2, text="Overlap", style="SnapHead.TLabel").pack(side="left", padx=(12, 0))
+        self.v_tb_ovl = tk.StringVar()
+        self.e_tb_ovl = ttk.Entry(r2, textvariable=self.v_tb_ovl, width=6, justify="right")
+        self.e_tb_ovl.pack(side="left", padx=(4, 1))
+        ttk.Label(r2, text="mm", style="Snap.TLabel").pack(side="left")
+        self.b_tb_set = ttk.Button(r2, text="Set for all flaps", command=self.set_all_slots_tb)
+        self.b_tb_set.pack(side="left", padx=(10, 4))
+        self.lbl_tb_mixed = ttk.Label(r2, text="", style="SnapHint.TLabel")
+        self.lbl_tb_mixed.pack(side="left", padx=4)
+        tip(self.e_tb_gap, "GAP = the closest distance between each flap and the element in front of it (mm).\n"
+                           "Type a value and press Enter (or click 'Set for all flaps'): every flap on every plane "
+                           "snaps to it.\nDifferent gaps per flap: Section tab > 'Gap between elements (per flap)'.")
+        tip(self.e_tb_ovl, "OVERLAP = how far each flap's leading edge sits in front of the trailing edge of the "
+                           "element ahead (mm). 0 = right above it, negative = behind it.\n"
+                           "Leave it empty to keep each flap's own overlap.")
+        tip(self.b_tb_set, "Put every flap on every plane at the gap / overlap typed here")
+        for e in (self.e_tb_gap, self.e_tb_ovl):
+            e.bind("<Return>", lambda ev: self.set_all_slots_tb())
+            e.bind("<KP_Enter>", lambda ev: self.set_all_slots_tb())
         # ---- nose bar
         self.fr_side_nose = ttk.Frame(top)
         self.v_n_ghost = tk.BooleanVar(value=True)
@@ -901,7 +943,12 @@ class App(tk.Tk, NoseUI, CfdUI):
         check_menu(self.fr_side_nose, "Show ▾", [("Front wing (grey)", self.v_n_ghost),
                                                      ("Loft sections", self.v_n_secs), ("Side key line", self.v_n_guides)],
                    command=lambda: self.nose_after_edit(light=True)).pack(side="left", padx=4)
-        ttk.Button(top, text="Fit view", command=lambda: self.redraw_side(fit=True)).pack(side="right", padx=4)
+        ttk.Button(self.fr_side_nose, text="Fit view", command=lambda: self.redraw_side(fit=True)).pack(
+            side="right", padx=4)
+        cbm = ttk.Checkbutton(self.fr_side_nose, text="Measure", variable=self.v_measure,
+                              command=self._measure_toggle, style="Toolbutton")
+        cbm.pack(side="right", padx=4)
+        tip(cbm, "Measure: click points on the nose to see their distance from the origin and between them.")
 
         self.fig_side = Figure(figsize=(8, 6), dpi=100)
         self.ax_side = self.fig_side.add_subplot(111)
@@ -1000,6 +1047,8 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.redraw_plan()
         elif idx == 3:
             self.redraw_front()
+        elif idx == 4:
+            self.aero_request(0)
 
     # ================================================================ undo (whole project)
     def _snapshot(self):
@@ -1105,6 +1154,7 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.redraw_3d(force=True)
         elif idx == 2:
             self.redraw_plan()
+        self.aero_request()
 
     def refresh_lists(self):
         m = self.model
@@ -1217,6 +1267,7 @@ class App(tk.Tk, NoseUI, CfdUI):
         self._show_place_frames()
         self._place_text()
         self.update_report()
+        self.aero_request()
 
     def _refresh_slot_values(self):
         m, st = self.model, self.cur_station
@@ -1227,17 +1278,29 @@ class App(tk.Tk, NoseUI, CfdUI):
                 vo.set(fmt(o, 2))
             except Exception:  # noqa
                 pass
-        if self.sel_elem >= 1:
-            g, o = m.measure_slot(st, self.sel_elem)
-            self.v_tb_gap.set(fmt(g, 2))
-            self.v_tb_ovl.set(fmt(o, 2))
-            state = "normal"
-        else:
+        self._refresh_snapbar()
+
+    def _refresh_snapbar(self):
+        """The yellow bar shows the gap / overlap shared by every flap (blank where the flaps differ)."""
+        m = self.model
+        if self.part not in ("front", "rear"):
+            return
+        if m.n_elem() < 2:
             self.v_tb_gap.set("")
             self.v_tb_ovl.set("")
-            state = "disabled"
-        self.e_tb_gap.configure(state=state)
-        self.e_tb_ovl.configure(state=state)
+            for w in (self.e_tb_gap, self.e_tb_ovl, self.b_tb_set):
+                w.configure(state="disabled")
+            self.lbl_tb_mixed.configure(text="one element only - add a flap in the Wing tab first")
+            return
+        for w in (self.e_tb_gap, self.e_tb_ovl, self.b_tb_set):
+            w.configure(state="normal")
+        g, o = m.uniform_slot()
+        trim = lambda v: ("%.2f" % v).rstrip("0").rstrip(".")  # noqa: E731
+        self.v_tb_gap.set("" if g is None else trim(g))
+        self.v_tb_ovl.set("" if o is None else trim(o))
+        diff = [n for n, v in (("gaps", g), ("overlaps", o)) if v is None]
+        self.lbl_tb_mixed.configure(text=("flaps have different " + " and ".join(diff) +
+                                          " - a value typed here sets them all") if diff else "")
 
     def update_report(self):
         try:
@@ -1259,6 +1322,107 @@ class App(tk.Tk, NoseUI, CfdUI):
             self._redraw_side_nose(fit)
         elif self.part in ("front", "rear"):
             self._redraw_side_wing(fit)
+        self._draw_measure()
+
+    # ================================================================ measure
+    def _measure_toggle(self):
+        self._meas = []
+        if self.v_measure.get():
+            self.nb_view.select(0)
+            self.set_status("MEASURE: click a point (it snaps to the nearest outline point). 1st click = distance "
+                            "from the origin, 2nd click = distance between the two points, 3rd click starts again. "
+                            "Untick Measure (or press M) to go back to editing.")
+        else:
+            self.set_status("Measure off")
+        self.redraw_side()
+
+    def _measure_points(self):
+        """Snap candidates: side-view (X, Z) points and their internal (x, y, z)."""
+        if self.part == "nose":
+            nm = self.project.nose
+            xs, zmax, zmin, ymax = nm.silhouettes(120)
+            P2 = np.vstack([np.column_stack([xs, zmax]), np.column_stack([xs, zmin])])
+            return P2, np.column_stack([P2[:, 0], np.zeros(len(P2)), P2[:, 1]])
+        m, st = self.model, self.cur_station
+        P2, P3 = [], []
+        for ei in range(m.n_elem()):
+            X, Z = m.section_loop(ei, st.sections[ei])
+            P2.append(np.column_stack([X, Z]))
+            P3.append(np.column_stack([X, np.full(len(X), st.y), Z]))
+        if m.endplate.enabled:
+            try:
+                ol = m.endplate_outline()
+                P2.append(ol)
+                P3.append(np.column_stack([ol[:, 0], np.full(len(ol), m.end().y), ol[:, 1]]))
+            except Exception:  # noqa
+                pass
+        return np.vstack(P2), np.vstack(P3)
+
+    def _measure_click(self, ev):
+        P2, P3 = self._measure_points()
+        px = self.ax_side.transData.transform(P2)
+        d = np.hypot(px[:, 0] - ev.x, px[:, 1] - ev.y)
+        i = int(np.argmin(d))
+        if d[i] < 15:
+            p = P3[i]
+            snapped = True
+        else:
+            y = 0.0 if self.part == "nose" else self.cur_station.y
+            p = np.array([ev.xdata, y, ev.ydata])
+            snapped = False
+        meas = getattr(self, "_meas", [])
+        if len(meas) >= 2:
+            meas = []
+        meas.append((p, self.part, snapped))
+        self._meas = meas
+        self.set_status(self._measure_text().replace("\n", "   |   "))
+        self.redraw_side()
+
+    def _car(self, p, part):
+        mdl = self.project.nose if part == "nose" else self.project.part(part)
+        try:
+            return mdl.to_car(np.array([p]))[0]
+        except Exception:  # noqa
+            return None
+
+    def _measure_text(self):
+        meas = getattr(self, "_meas", [])
+        if not meas:
+            return ""
+        lines = []
+        for k, (p, part, snapped) in enumerate(meas):
+            c = self._car(p, part)
+            lines.append(f"{'AB'[k]}: X {p[0]:.2f}   Y {p[1]:.2f}   Z {p[2]:.2f} mm from the origin"
+                         + ("" if snapped else " (free click)"))
+            if c is not None:
+                lines.append(f"    car coordinates: X {c[0]:.2f}   Y {c[1]:.2f}   Z {c[2]:.2f} mm")
+        if len(meas) == 2:
+            a, b = meas[0][0], meas[1][0]
+            dv = b - a
+            lines.append(f"A -> B: dX {dv[0]:+.2f}   dY {dv[1]:+.2f}   dZ {dv[2]:+.2f}   distance "
+                         f"{float(np.linalg.norm(dv)):.2f} mm")
+        return "\n".join(lines)
+
+    def _draw_measure(self):
+        if not getattr(self, "v_measure", None) or not self.v_measure.get() or self.part == "cfd":
+            return
+        ax = self.ax_side
+        ax.plot([0], [0], marker="+", ms=22, mew=2.2, color="#e8590c", zorder=30)
+        ax.annotate("ORIGIN (0, 0)", (0, 0), textcoords="offset points", xytext=(8, -14), color="#e8590c",
+                    fontsize=9, fontweight="bold", zorder=30)
+        meas = [m for m in getattr(self, "_meas", []) if m[1] == self.part]
+        for k, (p, part, snapped) in enumerate(meas):
+            ax.plot([0, p[0], p[0]], [0, 0, p[2]], ":", color="#e8590c", lw=1.0, zorder=29)
+            ax.plot([p[0]], [p[2]], "o", ms=8, mfc="#e8590c", mec="white", zorder=31)
+            ax.annotate("AB"[k], (p[0], p[2]), textcoords="offset points", xytext=(7, 6), color="#e8590c",
+                        fontsize=11, fontweight="bold", zorder=31)
+        if len(meas) == 2:
+            a, b = meas[0][0], meas[1][0]
+            ax.plot([a[0], b[0]], [a[2], b[2]], "-", color="#e8590c", lw=2.0, zorder=30)
+        txt = self._measure_text() or ("MEASURE: click a point on the drawing\n(snaps to the nearest outline point)")
+        ax.text(0.01, 0.99, txt, transform=ax.transAxes, va="top", ha="left", fontsize=8.5, family="monospace",
+                zorder=40, bbox=dict(boxstyle="round", fc="white", ec="#e8590c", alpha=0.95))
+        self.cv_side.draw_idle()
 
     def redraw_plan(self):
         if self.part == "nose":
@@ -1844,6 +2008,10 @@ class App(tk.Tk, NoseUI, CfdUI):
         if ev.inaxes is not self.ax_side or self._tb_active(self.tb_side) or ev.xdata is None:
             return
         self.cv_side.get_tk_widget().focus_set()
+        if self.v_measure.get():
+            if ev.button == 1:
+                self._measure_click(ev)
+            return
         if self.part == "nose":
             self._nose_press(ev)
             return
@@ -1938,16 +2106,16 @@ class App(tk.Tk, NoseUI, CfdUI):
             for s, x, z in d["start"]:
                 slots = dict(d["slots"][id(s)])
                 if snap and ei >= 1:
-                    # flap: slide along the slot - vertical = gap, horizontal = overlap (0.5 mm steps)
+                    # flap: the gap stays locked, dragging slides it along its slot (overlap, 0.5 mm steps)
                     g0, o0 = slots[ei]
-                    g = max(0.5, round((g0 + dz) * 2) / 2)
+                    prev_c = s.sections[ei - 1].chord
                     o = round((o0 - dx) * 2) / 2
-                    slots[ei] = (g, o)
+                    o = float(np.clip(o, -0.8 * g0, 0.9 * prev_c))
+                    slots[ei] = (g0, o)
                     m.resnap(s, slots, from_ei=ei)
                     if s is self.cur_station:
-                        msg = f"{m.elements[ei].name}: gap {g:.1f} mm, overlap {o:.1f} mm"
-                        self.v_tb_gap.set(fmt(g, 2))
-                        self.v_tb_ovl.set(fmt(o, 2))
+                        msg = (f"{m.elements[ei].name}: gap locked at {g0:.2f} mm, overlap {o:.1f} mm "
+                               f"(change the gap in the yellow bar)")
                 else:
                     nx, nz = x + dx, z + dz
                     if snap:
@@ -1961,9 +2129,11 @@ class App(tk.Tk, NoseUI, CfdUI):
                             sec.z_le += mc - lo
                             if s is self.cur_station:
                                 msg = f"{m.elements[ei].name} sits on the {mc:.0f} mm clearance line"
+                    if self.v_snap.get():
+                        # Snap on (Ctrl only frees the element in your hand): the flaps behind keep their gaps
                         m.resnap(s, slots, from_ei=ei + 1)
             if msg:
-                self.set_status(msg + "   (Ctrl = free move)")
+                self.set_status(msg + "   (Ctrl+drag = free move)")
         elif d["type"] == "ep":
             x, z = float(ev.xdata), float(ev.ydata)
             if self._snap_on(ev):
@@ -2083,12 +2253,68 @@ class App(tk.Tk, NoseUI, CfdUI):
         self._dirty3d = True
         if self.nb_view.index("current") == 2:
             self.redraw_plan()
+        self.aero_request()
 
     # ================================================================ snapping
     def _on_snap_toggle(self):
         self.model.settings.snap = bool(self.v_snap.get())
-        self.set_status("Snap on: flaps keep their slot gap / overlap" if self.v_snap.get() else
-                        "Snap off: everything moves freely")
+        self.set_status("Snap ON: flaps keep their gap to the element in front; dragging a flap slides it along "
+                        "its slot" if self.v_snap.get() else "Snap OFF: everything moves freely")
+
+    def focus_gap(self):
+        """Edit > Gap between elements: jump to the yellow bar above the Side view."""
+        if self.part not in ("front", "rear"):
+            self.set_part(self.project.active if self.project.active in ("front", "rear") else "front")
+        self.nb_view.select(0)
+        self.update_idletasks()
+        self.e_tb_gap.focus_set()
+        self.e_tb_gap.select_range(0, "end")
+        self.set_status("Type the gap between the elements (mm) and press Enter - every flap snaps to it")
+
+    def _key_measure(self, ev):
+        if isinstance(ev.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)) or self.part == "cfd":
+            return
+        self.v_measure.set(not self.v_measure.get())
+        self._measure_toggle()
+
+    def open_guide(self, anchor=None):
+        GuideWindow.show(self, anchor)
+
+    def set_all_slots_tb(self):
+        """Yellow bar: put every flap on every plane at the typed gap and/or overlap."""
+        m = self.model
+        if self.part not in ("front", "rear"):
+            return
+        if m.n_elem() < 2:
+            self.set_status("Only one element - there is no gap to set. Add a flap in the Wing tab first.")
+            return
+        gt, ot = self.v_tb_gap.get().strip(), self.v_tb_ovl.get().strip()
+        try:
+            g = float(gt) if gt else None
+            o = float(ot) if ot else None
+        except ValueError:
+            messagebox.showerror(APP, "Type numbers in mm, e.g. 12 or 12.5")
+            return
+        if g is None and o is None:
+            self.set_status("Type a gap (and/or an overlap) in the yellow bar, then press Enter")
+            return
+        if g is not None and g <= 0:
+            messagebox.showerror(APP, "The gap must be more than 0 mm")
+            return
+        self.push_undo()
+        short = [0.0]
+
+        def f():
+            short[0] = m.set_all_slots(gap=g, overlap=o)
+        if self.guard(f):
+            self.refresh_after_edit()
+            what = " and ".join(t for t in ((f"gap {g:g} mm" if g is not None else ""),
+                                            (f"overlap {o:g} mm" if o is not None else "")) if t)
+            if short[0] > 0.01:
+                self.set_status(f"Every flap set to {what} - but with that overlap some flaps can't get that close "
+                                f"(up to {short[0]:.1f} mm more): increase the overlap")
+            else:
+                self.set_status(f"Every flap on every plane is now at {what}")
 
     def set_slot(self, ei, from_toolbar=False):
         """Type a gap / overlap: the flap snaps there (and everything behind it follows)."""
@@ -2232,8 +2458,12 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.set_status("General settings applied")
 
     def apply_element(self):
+        m = self.model
+        keep = bool(self.v_snap.get()) and m.n_elem() > 1
+        slots = {id(s): m.measure_slots(s) for s in m.stations} if keep else None
+
         def f():
-            e = self.model.elements[self.sel_elem]
+            e = m.elements[self.sel_elem]
             e.name = self.v_el_name.get().strip() or e.name
             e.kind = self.v_el_kind.get()
             e.code = self.v_el_code.get().strip()
@@ -2242,12 +2472,14 @@ class App(tk.Tk, NoseUI, CfdUI):
             e.kt_te_angle = fnum(self.v_el_kte, "K-T trailing edge angle")
             e.inverted = bool(self.v_el_inv.get())
             e.te_thickness = max(0.0, fnum(self.v_el_te, "TE thickness"))
-            self.model.validate_element(e)
+            m.validate_element(e)
+            if slots:                   # Snap: a new aerofoil (thicker, thinner ...) keeps every gap
+                for s in m.stations:
+                    m.resnap(s, slots[id(s)], from_ei=max(1, self.sel_elem))
         self.push_undo()
         if self.guard(f):
             self.refresh_all()
-            self.set_status("Element updated")
-
+            self.set_status("Element updated" + (" - flaps kept their gaps (Snap)" if slots else ""))
     def _on_kind(self):
         k = self.v_el_kind.get()
         code = self.v_el_code.get().strip()
@@ -2286,11 +2518,15 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.set_status(f"Imported {os.path.basename(path)}")
 
     def add_element(self):
+        g, o = self.model.uniform_slot() if self.model.n_elem() > 1 else (None, None)
+        g = 12.0 if g is None else g
+        o = 15.0 if o is None else o
         self.push_undo()
-        if self.guard(lambda: self.model.add_element()):
+        if self.guard(lambda: self.model.add_element(gap=g, overlap=o)):
             self.sel_elem = self.model.n_elem() - 1
             self.refresh_all(fit=True)
-
+            self.set_status(f"Added {self.model.elements[-1].name} behind the last element: gap {g:g} mm, "
+                            f"overlap {o:g} mm")
     def remove_element(self):
         if not messagebox.askyesno(APP, f"Remove element '{self.model.elements[self.sel_elem].name}'?"):
             return
@@ -2368,19 +2604,26 @@ class App(tk.Tk, NoseUI, CfdUI):
             self.refresh_all()
 
     def apply_planform(self):
+        m = self.model
+        keep = bool(self.v_snap.get()) and m.n_elem() > 1
+        slots = {id(s): m.measure_slots(s) for s in m.stations} if keep else None
+
         def f():
             sel = self.v_pf_el.get()
-            eis = range(self.model.n_elem()) if sel == "All elements" else [int(sel.split()[0][1:]) - 1]
+            eis = list(range(m.n_elem())) if sel == "All elements" else [int(sel.split()[0][1:]) - 1]
             taper = fnum(self.v_pf_taper, "taper")
             if taper <= 0:
                 raise ValueError("Taper must be > 0")
-            self.model.apply_planform(list(eis), fnum(self.v_pf_sweep, "sweep"), fnum(self.v_pf_dih, "dihedral"),
-                                      taper, fnum(self.v_pf_twist, "twist"))
+            m.apply_planform(eis, fnum(self.v_pf_sweep, "sweep"), fnum(self.v_pf_dih, "dihedral"),
+                             taper, fnum(self.v_pf_twist, "twist"))
+            if slots:                   # Snap: the flaps behind keep their gaps (all elements: every flap)
+                first = 1 if len(eis) > 1 else max(eis) + 1
+                for s in m.stations:
+                    m.resnap(s, slots[id(s)], from_ei=first)
         self.push_undo()
         if self.guard(f):
             self.refresh_all()
-            self.set_status("Planform applied")
-
+            self.set_status("Planform applied" + (" - flaps kept their gaps (Snap)" if slots else ""))
     def apply_tip_curl(self):
         def f():
             sel = self.v_tc_el.get()
@@ -2885,17 +3128,18 @@ class App(tk.Tk, NoseUI, CfdUI):
 SIDE VIEW - WINGS (X-Z)
   Plane drop-down / < > ............ choose the profile plane you are editing
   Left click on an element ......... select it
-  Left drag ........................ move it. With SNAP on, a flap slides along its slot:
-                                     up/down = gap, left/right = overlap (0.5 mm steps) and
-                                     every element behind it follows
-  Ctrl + drag ...................... free move (no snapping)
-  gap / overlap boxes (toolbar) .... type the selected flap's slot + Enter -> it snaps there
+  Left drag ........................ move it. With SNAP on, a flap keeps its gap and slides
+                                     along its slot (left/right = overlap, 0.5 mm steps); every
+                                     element behind it follows
+  Ctrl + drag ...................... free move of the element you hold (flaps behind still follow)
+  Yellow bar: Gap between elements . type a gap (and/or overlap) + Enter or 'Set for all flaps'
+                                     -> every flap on every plane snaps to it  (Ctrl+G jumps there)
   Mouse wheel ...................... angle 0.5 deg (Shift: 0.1); flaps behind keep their slot
   Ctrl + wheel ..................... chord 5 mm (Ctrl+Shift: 1 mm)
   Arrow keys ....................... nudge 1 mm (Shift: 0.1 mm); with Snap a flap's arrows change
                                      its gap (up/down) and overlap (left/right)
   Main element + Snap .............. 0.5 mm grid, catches the minimum-clearance line
-  Section tab > Slot gaps .......... every slot's gap / overlap; 'Snap all planes' copies them
+  Section tab > Gap between elements (per flap) .. a different gap / overlap for each flap
   'Apply to ALL planes' ............ drags, wheel and edits hit every plane at once
 
 ENDPLATE (Endplate tab > Freeform > 'Drag corner points in Side view')
@@ -2911,6 +3155,11 @@ NOSE CONE
 
 PLAN VIEW
   Click near a plane line .......... make it the active plane (wings)
+
+AEROFOIL CFD (2D) VIEW (wings)
+  Shows the 2-D CFD (panel method) of the element you selected - or the whole plane - as drawn:
+  flow field, surface pressure, polars. It recalculates by itself after every change.
+  Speed / Ground effect / Angle change (what-if tilt) / Detail / Colour by: in the yellow bar.
 
 3D VIEW (SolidWorks style)
   Middle drag or left drag ......... rotate

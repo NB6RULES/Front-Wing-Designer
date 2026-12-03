@@ -751,21 +751,108 @@ class WingModel:
         self.autofit_endplate()
 
     # ---------------- element placement ----------------
-    def _place_after(self, ei: int, st: Station, gap=12.0, overlap=15.0):
+    def _place_after(self, ei: int, st: Station, gap=12.0, overlap=15.0, tol=1e-4):
+        """Put element ei in its slot behind element ei-1 on plane st: its LE `overlap` mm ahead of the
+        TE in front (overlap = that TE's X - this LE's X) and its closest distance to that element = gap.
+        Only the height changes, so this is a 1-D root search on a rigidly moved loop. Returns the gap
+        actually reached: larger than asked only when the overlap makes the gap impossible (e.g. a flap far
+        behind the TE), and the flap is then put at its closest possible position."""
         prev, cur = st.sections[ei - 1], st.sections[ei]
         tx, tz = self.chord_point(prev, 1.0)
-        cur.x_le = tx - overlap
-        cur.z_le = tz + gap
+        up = 1.0 if self.elements[ei - 1].inverted else -1.0     # slot side: above an inverted element
+        gap = float(gap)
+        cur.x_le = tx - float(overlap)
+        cur.z_le = tz
         A = np.column_stack(self.section_loop(ei - 1, prev))
-        for _ in range(20):
-            B = np.column_stack(self.section_loop(ei, cur))
-            d, _, _ = min_dist(A, B)
-            if loops_intersect(A, B):
+        B0 = np.column_stack(self.section_loop(ei, cur))
+        pa = MplPath(A)
+
+        reach = max(3.0 * gap, 40.0)    # distances beyond this only need to be "big"
+
+        def f(u):                       # signed closest distance - gap; |f'| <= 1 where the loops are apart
+            B = B0 + (0.0, up * u)
+            lo_b, hi_b = B.min(axis=0) - reach, B.max(axis=0) + reach
+            near = A[(A[:, 0] >= lo_b[0]) & (A[:, 0] <= hi_b[0]) & (A[:, 1] >= lo_b[1]) & (A[:, 1] <= hi_b[1])]
+            d = min_dist(near, B)[0] if len(near) else reach
+            if pa.contains_points(B).any() or MplPath(B).contains_points(A).any():
                 d = -d
-            err = gap - d
-            if abs(err) < 0.005:
+            return min(d, reach) - gap
+
+        def done(u, fu):
+            cur.z_le = tz + up * u
+            return gap + fu
+
+        u, fu = gap, f(gap)
+        lo = hi = None                  # (u, f) with f < 0 / f >= 0
+        if fu < 0:                      # too close / inside: climb out
+            lo = (u, fu)
+            for _ in range(60):
+                u += max(1.0, -1.5 * fu, 0.25 * gap)
+                fu = f(u)
+                if fu >= 0:
+                    break
+                lo = (u, fu)
+            hi = (u, fu)
+        else:                           # clear: come down (sphere steps, sped up by secant steps)
+            hi = (u, fu)
+            last = None
+            for _ in range(60):
+                if hi[1] < tol:
+                    return done(*hi)
+                step = hi[1]
+                if last is not None and hi[0] != last[0]:
+                    slope = (last[1] - hi[1]) / (last[0] - hi[0])
+                    if slope > 0.02:
+                        step = hi[1] / min(slope, 1.0) * 1.1       # aim a little past the root -> bracket
+                un = hi[0] - step
+                fn = f(un)
+                if fn < 0:
+                    lo = (un, fn)
+                    break
+                if fn >= hi[1] - 1e-9:  # no longer getting closer: the gap can't be reached here
+                    a, b = un, hi[0]    # closest position lies between -> golden-section minimum
+                    g = 0.5 * (math.sqrt(5.0) - 1.0)
+                    c, d = b - g * (b - a), a + g * (b - a)
+                    fc, fd = f(c), f(d)
+                    for _ in range(30):
+                        if fc < fd:
+                            b, d, fd = d, c, fc
+                            c = b - g * (b - a)
+                            fc = f(c)
+                        else:
+                            a, c, fc = c, d, fd
+                            d = a + g * (b - a)
+                            fd = f(d)
+                    um = 0.5 * (a + b)
+                    fm = f(um)
+                    if fm < 0:          # the minimum dips inside after all -> bracket and solve
+                        lo = (um, fm)
+                        break
+                    return done(um, fm)
+                last, hi = hi, (un, fn)
+            if lo is None:
+                return done(*hi)
+        # bracketed: Illinois regula falsi
+        (u0, f0), (u1, f1) = lo, hi
+        side = 0
+        for _ in range(80):
+            un = u1 - f1 * (u1 - u0) / (f1 - f0) if f1 != f0 else 0.5 * (u0 + u1)
+            if not (min(u0, u1) < un < max(u0, u1)):
+                un = 0.5 * (u0 + u1)
+            fn = f(un)
+            if fn >= 0:
+                u1, f1 = un, fn
+                if side == 1:
+                    f0 *= 0.5
+                side = 1
+            else:
+                u0, f0 = un, fn
+                if side == -1:
+                    f1 *= 0.5
+                side = -1
+            if (fn >= 0 and fn < tol) or abs(u1 - u0) < 1e-7:
                 break
-            cur.z_le += err
+        return done(u1, f(u1))
 
     # ---------------- slot snapping ----------------
     def measure_slot(self, st: Station, ei: int):
@@ -781,6 +868,34 @@ class WingModel:
 
     def measure_slots(self, st: Station):
         return {ei: self.measure_slot(st, ei) for ei in range(1, self.n_elem())}
+
+    def uniform_slot(self, tol=0.01):
+        """(gap, overlap) shared by every flap on every plane; either is None where they differ."""
+        if self.n_elem() < 2:
+            return None, None
+        vals = [self.measure_slot(st, ei) for st in self.stations for ei in range(1, self.n_elem())]
+        g = np.array([v[0] for v in vals])
+        o = np.array([v[1] for v in vals])
+        gu = round(float(g.mean()), 3) if np.ptp(g) <= tol else None
+        ou = round(float(o.mean()), 3) if np.ptp(o) <= tol else None
+        return gu, ou
+
+    def set_all_slots(self, gap=None, overlap=None, stations=None, elements=None):
+        """Put every flap (or `elements`) on every plane (or `stations`) at this gap and/or overlap; a value
+        left as None keeps each flap's own. Flaps behind follow. Returns the largest gap shortfall (mm) where
+        an overlap made the gap impossible (0 = all exact)."""
+        worst = 0.0
+        eis = list(range(1, self.n_elem())) if elements is None else [e for e in elements if e >= 1]
+        for st in (self.stations if stations is None else stations):
+            slots = self.measure_slots(st)
+            for ei in eis:
+                g, o = slots[ei]
+                slots[ei] = (g if gap is None else float(gap), o if overlap is None else float(overlap))
+            for ei in range(1, self.n_elem()):
+                g, o = slots[ei]
+                got = self._place_after(ei, st, g, o)
+                worst = max(worst, got - g)
+        return worst
 
     def resnap(self, st: Station, slots: dict, from_ei: int = 1):
         """Put elements from_ei, from_ei+1 ... back at their slot (gap, overlap) behind the element in
@@ -798,7 +913,7 @@ class WingModel:
             raise ValueError("The first element has nothing in front of it to be placed behind")
         self._place_after(ei, st, gap, overlap)
 
-    def add_element(self, name=None):
+    def add_element(self, name=None, gap=12.0, overlap=15.0):
         last = self.n_elem() - 1
         e = ElementDef(name=name or f"Flap{self.n_elem()}", code="6409")
         self.elements.append(e)
@@ -806,7 +921,7 @@ class WingModel:
             p = st.sections[last]
             st.sections.append(Section(chord=max(40.0, p.chord * 0.7), angle=p.angle + 12.0,
                                        x_le=p.x_le, z_le=p.z_le))
-            self._place_after(last + 1, st, 12.0, 15.0)
+            self._place_after(last + 1, st, float(gap), float(overlap))
 
     def remove_element(self, ei: int):
         if self.n_elem() <= 1:

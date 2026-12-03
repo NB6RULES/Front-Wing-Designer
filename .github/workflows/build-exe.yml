@@ -39,6 +39,9 @@ jobs:
       - name: CFD case writer + log parser tests
         run: python tests/cfd_test.py
 
+      - name: Aerofoil CFD (panel method) + snap tests
+        run: python tests/aero2d_test.py
+
       - name: AI assistant tests (fake provider servers, DPAPI key storage)
         run: python tests/ai_test.py
 
@@ -54,6 +57,7 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --name FrontWingDesigner-AI
           --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder
           --collect-all tkinterdnd2
+          --add-data "docs/USER_GUIDE.md;docs" --add-data "docs/guide;docs/guide"
           --icon assets/icon.ico
           wing_designer.py
 

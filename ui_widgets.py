@@ -126,5 +126,18 @@ def setup_styles(root):
               foreground=[("selected", "white")])
     style.configure("Bar.TFrame", background=base)
     style.configure("Warn.TLabel", foreground="#b00020", font=("Segoe UI", 8, "bold"))
+    snap_bg = "#fff4d6"                                   # the snap / gap bar stands out a little
+    style.configure("Snap.TFrame", background=snap_bg)
+    style.configure("Snap.TLabel", background=snap_bg, font=("Segoe UI", 9))
+    style.configure("SnapHead.TLabel", background=snap_bg, font=("Segoe UI", 9, "bold"))
+    style.configure("SnapHint.TLabel", background=snap_bg, foreground="#8a5a00", font=("Segoe UI", 8))
+    style.configure("Snap.TCheckbutton", background=snap_bg, font=("Segoe UI", 9, "bold"))
+    style.map("Snap.TCheckbutton", background=[("active", snap_bg)])
+    style.configure("Snap.TRadiobutton", background=snap_bg, font=("Segoe UI", 9))
+    style.map("Snap.TRadiobutton", background=[("active", snap_bg)])
+    style.configure("Card.TFrame", background="#ffffff", relief="solid", borderwidth=1)
+    style.configure("CardTitle.TLabel", background="#ffffff", foreground="#5a6270", font=("Segoe UI", 8))
+    style.configure("CardValue.TLabel", background="#ffffff", foreground="#1b2430", font=("Segoe UI", 13, "bold"))
+    style.configure("CardSub.TLabel", background="#ffffff", foreground="#5a6270", font=("Segoe UI", 8))
     style.configure("Good.TLabel", foreground="#11734b", font=("Segoe UI", 8, "bold"))
     return style
