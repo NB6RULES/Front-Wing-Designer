@@ -36,6 +36,9 @@ jobs:
         run: |
           python tests/smoke_test.py
 
+      - name: CFD case writer + log parser tests
+        run: python tests/cfd_test.py
+
       - name: Install OpenCascade (test only, not bundled)
         continue-on-error: true
         run: pip install cadquery-ocp

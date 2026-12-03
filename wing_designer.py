@@ -1,8 +1,8 @@
 """
-Front Wing Designer
-===================
-Multi-element front wing point-cloud generator for SolidWorks
-(Insert > Curve > Curve Through XYZ Points).
+Front Wing Designer - aero package edition
+==========================================
+Front wing, rear wing and nose cone for the car, with point clouds + STEP solids for SolidWorks /
+Star-CCM+ and a built-in OpenFOAM (WSL) CFD run.
 
 Run:   python wing_designer.py
 Build: see build_exe.bat  (PyInstaller -> FrontWingDesigner.exe)
@@ -35,10 +35,16 @@ for _k in list(matplotlib.rcParams.keys()):
     if _k.startswith("keymap."):
         matplotlib.rcParams[_k] = []
 
-from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, COMMON_NACA, COMMON_NACA5,
-                       AIRFOIL_KINDS, airfoil_label, PATH_REFS,
-                       PATH_TYPES, SIDES, PLACE_MODES, CAR_X_DIRS, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS, PIVOT_FRAC, VERSION, parse_dat,
-                       min_dist, loops_intersect, solidworks_guide, natural_cubic)
+from wing_core import (WingModel, ElementDef, Section, Station, PRESETS, REAR_PRESETS, PARTS, COMMON_NACA,
+                       COMMON_NACA5, AIRFOIL_KINDS, airfoil_label, PATH_REFS,
+                       PATH_TYPES, SIDES, PLACE_MODES, CAR_X_DIRS, EP_SHAPES, EP_SECTIONS, EP_PLAN_PRESETS, PIVOTS,
+                       PIVOT_FRAC, VERSION, parse_dat, min_dist, loops_intersect, solidworks_guide, natural_cubic)
+from project import AeroProject, axle_behind_front
+from nose_core import nose_guide
+from ui_widgets import Collapsible, tip, check_menu, setup_styles
+from ui_nose import NoseUI
+from ui_cfd import CfdUI
+import cfd_openfoam
 import updater
 
 try:  # native drag & drop (tkdnd); the app still works without it
@@ -49,6 +55,8 @@ except Exception:  # noqa
 
 APP = "Front Wing Designer"
 COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b", "#e377c2"]
+PART_MODES = [("front", "Front wing"), ("rear", "Rear wing"), ("nose", "Nose cone"), ("cfd", "CFD")]
+MESH_EXTS = (".stl", ".obj", ".ply", ".step", ".stp", ".iges", ".igs")
 
 
 def color(i):
@@ -86,7 +94,8 @@ class ScrollFrame(ttk.Frame):
         self.canvas.unbind_all("<Button-5>")
 
     def _on_wheel(self, e):
-        self.canvas.yview_scroll(int(-e.delta / 120) * 2, "units")
+        if self.inner.winfo_reqheight() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(int(-e.delta / 120) * 2, "units")
 
 
 def fnum(var, what):
@@ -103,15 +112,19 @@ def fmt(v, d=2):
 # --------------------------------------------------------------------------
 # Main application
 # --------------------------------------------------------------------------
-class App(tk.Tk):
+class App(tk.Tk, NoseUI, CfdUI):
+    APP = APP
+
     def __init__(self):
         super().__init__()
         self.title(f"{APP} v{VERSION}")
         self._set_app_icon()
-        self.geometry("1500x900")
+        self.geometry("1500x920")
         self.minsize(1100, 700)
 
-        self.model = WingModel()
+        self.project = AeroProject()
+        self.model: WingModel = self.project.front
+        self.part = "front"
         self.cur_station: Station = self.model.mid()
         self.sel_elem = 0
         self._drag = None
@@ -122,24 +135,19 @@ class App(tk.Tk):
         self._fit_side = True
         self._dirty3d = True
         self._project_path = None
+        self._part_state = {}
 
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure("Head.TLabel", font=("Segoe UI", 10, "bold"))
-        style.configure("Small.TLabel", font=("Segoe UI", 8))
-        style.configure("Accent.TButton", font=("Segoe UI", 9, "bold"))
-
+        setup_styles(self)
         self._build_menu()
         self._build_layout()
-        self.refresh_all(fit=True)
+        self.set_part("front", initial=True)
         self.bind_all("<Control-z>", lambda e: self.undo())
         self.bind_all("<Control-y>", lambda e: self.redo())
         self.bind_all("<Control-s>", lambda e: self.save_project())
         self.bind_all("<Control-o>", lambda e: self.open_project())
         self.bind_all("<Control-e>", lambda e: self.do_export())
+        for i, (key, _) in enumerate(PART_MODES):
+            self.bind_all(f"<Alt-Key-{i + 1}>", lambda e, k=key: self.set_part(k))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._setup_drag_drop()
         # ---- updates
@@ -157,25 +165,36 @@ class App(tk.Tk):
         except Exception as ex:  # noqa
             print("icon not set:", ex)
 
+
     # ================================================================ menu
     def _build_menu(self):
         self._upd_cfg = updater.load_config()
         self.v_auto_upd = tk.BooleanVar(value=bool(self._upd_cfg.get("auto_check", True)))
         mb = tk.Menu(self)
         fm = tk.Menu(mb, tearoff=0)
-        fm.add_command(label="New from preset...", command=self.new_from_preset)
+        fm.add_command(label="New project", command=self.new_project)
         fm.add_command(label="Open project...  (Ctrl+O)", command=self.open_project)
         fm.add_command(label="Save project  (Ctrl+S)", command=self.save_project)
         fm.add_command(label="Save project as...", command=lambda: self.save_project(as_new=True))
         fm.add_separator()
-        fm.add_command(label="Export point clouds  (Ctrl+E)", command=self.do_export)
+        fm.add_command(label="Export this part  (Ctrl+E)", command=self.do_export)
+        fm.add_command(label="Export all parts...", command=self.export_all)
+        fm.add_separator()
+        fm.add_command(label="Import chassis profile for the nose (DXF / SVG)...",
+                       command=lambda: (self.set_part("nose"), self.nose_import()))
         fm.add_separator()
         fm.add_command(label="Exit", command=self._on_close)
         mb.add_cascade(label="File", menu=fm)
         em = tk.Menu(mb, tearoff=0)
         em.add_command(label="Undo  (Ctrl+Z)", command=self.undo)
         em.add_command(label="Redo  (Ctrl+Y)", command=self.redo)
+        em.add_separator()
+        em.add_command(label="Snap all flaps to their slot gaps (all planes)", command=self.snap_all_planes)
         mb.add_cascade(label="Edit", menu=em)
+        vm = tk.Menu(mb, tearoff=0)
+        for i, (key, lab) in enumerate(PART_MODES):
+            vm.add_command(label=f"{lab}   (Alt+{i + 1})", command=lambda k=key: self.set_part(k))
+        mb.add_cascade(label="Part", menu=vm)
         hm = tk.Menu(mb, tearoff=0)
         hm.add_command(label="Mouse & keyboard controls", command=self.show_controls)
         hm.add_command(label="SolidWorks import steps", command=self.show_sw_help)
@@ -187,35 +206,51 @@ class App(tk.Tk):
             f"https://github.com/{updater.REPO}"))
         hm.add_separator()
         hm.add_command(label="About", command=lambda: messagebox.showinfo(
-            APP, f"{APP} v{VERSION}\nMulti-element front wing point-cloud generator\n"
-                 f"for SolidWorks Curve Through XYZ Points.\n\ngithub.com/{updater.REPO}"))
+            APP, f"{APP} v{VERSION}\nFront wing, rear wing and nose cone design for SolidWorks / Star-CCM+\n"
+                 f"(point clouds, STEP solids) with OpenFOAM CFD in WSL.\n\ngithub.com/{updater.REPO}"))
         mb.add_cascade(label="Help", menu=hm)
         self.config(menu=mb)
 
     # ================================================================ layout
     def _build_layout(self):
-        pw = ttk.PanedWindow(self, orient="horizontal")
-        pw.pack(fill="both", expand=True)
-        left = ttk.Frame(pw, width=470)
-        right = ttk.Frame(pw)
-        pw.add(left, weight=0)
-        pw.add(right, weight=1)
+        bar = ttk.Frame(self, style="Bar.TFrame", padding=(6, 4))
+        bar.pack(fill="x", side="top")
+        self.v_part = tk.StringVar(value="front")
+        for key, lab in PART_MODES:
+            if key == "cfd":
+                ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+            rb = ttk.Radiobutton(bar, text=lab, value=key, variable=self.v_part, style="Part.Toolbutton",
+                                 command=lambda: self.set_part(self.v_part.get()))
+            rb.pack(side="left", padx=2)
+        self.v_proj_label = tk.StringVar(value="Untitled project")
+        ttk.Label(bar, textvariable=self.v_proj_label, style="Hint.TLabel", background="#f3f4f6").pack(side="right",
+                                                                                                    padx=6)
 
-        self.nb_left = ttk.Notebook(left)
-        self.nb_left.pack(fill="both", expand=True)
+        self.pw = ttk.PanedWindow(self, orient="horizontal")
+        self.pw.pack(fill="both", expand=True)
+        self.left = ttk.Frame(self.pw, width=480)
+        self.right = ttk.Frame(self.pw)
+        self.pw.add(self.left, weight=0)
+        self.pw.add(self.right, weight=1)
+        self._sash_ok = False
+        self.pw.bind("<Configure>", self._init_sash, add="+")
+
+        self.nb_left = ttk.Notebook(self.left)
         self._tab_wing()
         self._tab_planes()
         self._tab_section()
         self._tab_endplate()
-        self._tab_path()
         self._tab_export()
+        self._build_nose_panel(self.left, ScrollFrame)
+        self._build_cfd_panel(self.left, ScrollFrame)
 
-        self.nb_view = ttk.Notebook(right)
-        self.nb_view.pack(fill="both", expand=True)
+        self.nb_view = ttk.Notebook(self.right)
         self._view_side()
         self._view_3d()
         self._view_plan()
+        self._view_front()
         self.nb_view.bind("<<NotebookTabChanged>>", lambda e: self._on_view_tab())
+        self._build_cfd_views(self.right)
 
         self.status = tk.StringVar(value="Ready")
         sb = ttk.Frame(self, relief="sunken")
@@ -225,6 +260,22 @@ class App(tk.Tk):
         ttk.Label(sb, textvariable=self.mouse_var, width=36, anchor="e").pack(side="right", padx=4)
 
     # --- helpers for forms
+    LEFT_W = 480
+
+    def _init_sash(self, _e=None):
+        """Give the controls panel its width once the window has its real size. Tk ignores sashpos
+        while the paned window is still unmapped (that left the panel squeezed on start-up)."""
+        if self._sash_ok:
+            return
+        w = self.pw.winfo_width()
+        if w < 800:
+            return
+        want = min(self.LEFT_W, w - 420)
+        self.pw.sashpos(0, want)
+        self._sash_ok = abs(self.pw.sashpos(0) - want) <= 3
+        if not self._sash_ok:
+            self.after(60, self._init_sash)
+
     def _row(self, parent, r, label, var, width=12, kind="entry", values=None, cmd=None, tip=None):
         ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=(6, 4), pady=2)
         if kind == "entry":
@@ -249,15 +300,92 @@ class App(tk.Tk):
                 w.bind("<Return>", lambda e: cmd())
         w.grid(row=r, column=1, columnspan=1 if tip else 2, sticky="we", padx=(0, 6), pady=2)
         if tip:
-            ttk.Label(parent, text=tip, style="Small.TLabel", foreground="#666").grid(
-                row=r, column=2, sticky="w", padx=(0, 4))
+            ttk.Label(parent, text=tip, style="Hint.TLabel").grid(row=r, column=2, sticky="w", padx=(0, 4))
         return w
 
+    def _sec(self, parent, text, r, open_=True):
+        c = Collapsible(parent, text, open=open_)
+        c.grid(row=r, column=0, sticky="we", padx=4, pady=2)
+        return c.body
+
     def _lf(self, parent, text, r):
-        f = ttk.LabelFrame(parent, text=text)
-        f.grid(row=r, column=0, sticky="we", padx=6, pady=5)
-        f.columnconfigure(1, weight=1)
-        return f
+        return self._sec(parent, text, r, True)
+
+    def _browse_into(self, var):
+        d = filedialog.askdirectory(title="Choose a folder", initialdir=var.get() or None)
+        if d:
+            var.set(d)
+
+    @staticmethod
+    def _open_path(path):
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # noqa
+            elif sys.platform == "darwin":
+                os.system(f'open "{path}"')
+            else:
+                os.system(f'xdg-open "{path}" &')
+        except Exception:  # noqa
+            pass
+
+    # ================================================================ parts
+    def set_part(self, key, initial=False):
+        """Switch the workspace: Front wing / Rear wing / Nose cone / CFD."""
+        if not initial and self._drag:
+            return
+        prev = getattr(self, "part", None)
+        if prev in ("front", "rear") and not initial:
+            self._part_state[prev] = (self.cur_station.name, self.sel_elem)
+        self.part = key
+        self.v_part.set(key)
+        self.project.active = key if key in PARTS else self.project.active
+        for w in (self.nb_left, self.nb_nose, self.cfd_panel, self.nb_view, self.nb_cfd):
+            w.pack_forget()
+        if key in ("front", "rear"):
+            self.model = self.project.part(key)
+            name, sel = self._part_state.get(key, (None, 0))
+            self.cur_station = next((s for s in self.model.stations if s.name == name), self.model.mid())
+            self.sel_elem = min(sel, self.model.n_elem() - 1)
+            self.nb_left.pack(fill="both", expand=True)
+            self.nb_view.pack(fill="both", expand=True)
+            self.nb_view.hide(3)
+            self.cb_preset["values"] = self.model.presets()
+            if self.v_preset.get() not in self.model.presets():
+                self.v_preset.set(self.model.presets()[1])
+            self._side_bar_mode("wing")
+        elif key == "nose":
+            self.nb_nose.pack(fill="both", expand=True)
+            self.nb_view.pack(fill="both", expand=True)
+            self.nb_view.add(self.fr_front)                  # un-hide the front view
+            self._side_bar_mode("nose")
+        else:
+            self.cfd_panel.pack(fill="both", expand=True)
+            self.nb_cfd.pack(fill="both", expand=True)
+            self.cfd_refresh_fields()
+            self.cfd_preview()
+        self._fit_side = True
+        if key != "cfd":
+            self.refresh_all(fit=True)
+        names = {"front": "Front wing", "rear": "Rear wing", "nose": "Nose cone", "cfd": "CFD (OpenFOAM in WSL)"}
+        self.set_status(f"{names[key]} - " + {
+            "front": "drag elements in the Side view; flaps keep their slot gap while Snap is on",
+            "rear": "placed from the rear axle (Export tab); rule checks in the Wing tab",
+            "nose": "import the chassis front profile (DXF / SVG), drag the tip in the Side view",
+            "cfd": "tick the parts, then Run CFD (OpenFOAM in WSL Ubuntu)"}[key])
+
+    def _side_bar_mode(self, mode):
+        if mode == "wing":
+            self.fr_side_nose.pack_forget()
+            self.fr_side_wing.pack(side="left", fill="x", expand=True)
+            self.lbl_side_hint.configure(text="Click = select | drag = move (Snap: flaps slide along their slot, "
+                                              "Ctrl+drag = free) | wheel = angle (Shift fine) | Ctrl+wheel = chord | "
+                                              "arrows = nudge")
+        else:
+            self.fr_side_wing.pack_forget()
+            self.fr_side_nose.pack(side="left", fill="x", expand=True)
+            self.lbl_side_hint.configure(text="Drag the orange circle (tip: length + height) or square (chassis "
+                                              "profile height). Snap rounds to whole mm and catches the car front "
+                                              "point; Ctrl = free")
 
     # ================================================================ tab: wing
     def _tab_wing(self):
@@ -266,27 +394,14 @@ class App(tk.Tk):
         p = sf.inner
         p.columnconfigure(0, weight=1)
 
-        f = self._lf(p, "Wing type", 0)
+        f = self._sec(p, "Wing type", 0)
         self.v_preset = tk.StringVar(value=PRESETS[1])
-        self._row(f, 0, "Preset", self.v_preset, 28, "combo", PRESETS)
-        ttk.Button(f, text="Load preset (replaces current wing)", command=self.apply_preset).grid(
+        self.cb_preset = self._row(f, 0, "Preset", self.v_preset, 30, "combo", PRESETS)
+        ttk.Button(f, text="Load preset (replaces this wing)", command=self.apply_preset).grid(
             row=1, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "General", 1)
-        self.v_wname = tk.StringVar()
-        self.v_npts = tk.StringVar()
-        self.v_side = tk.StringVar()
-        self.v_minclr = tk.StringVar()
-        self._row(f, 0, "Wing name", self.v_wname, 20, cmd=self.apply_general)
-        self._row(f, 1, "Points per surface", self.v_npts, 8, "spin", (30, 400, 10), cmd=self.apply_general,
-                  tip="x2 per profile")
-        self._row(f, 2, "Side", self.v_side, 12, "combo", SIDES, cmd=self.apply_general)
-        self._row(f, 3, "Min ground clearance", self.v_minclr, 8, cmd=self.apply_general, tip="mm (NCR: 40)")
-        ttk.Button(f, text="Apply", command=self.apply_general).grid(row=4, column=0, columnspan=3,
-                                                                    sticky="we", padx=6, pady=3)
-
-        f = self._lf(p, "Elements (front to rear)", 2)
-        self.tree_el = ttk.Treeview(f, columns=("name", "foil", "inv", "te"), show="headings", height=5)
+        f = self._sec(p, "Elements (front to rear)", 1)
+        self.tree_el = ttk.Treeview(f, columns=("name", "foil", "inv", "te"), show="headings", height=4)
         for c, t, w in (("name", "Name", 70), ("foil", "Aerofoil", 170), ("inv", "Inverted", 60),
                         ("te", "TE t [mm]", 60)):
             self.tree_el.heading(c, text=t)
@@ -295,12 +410,10 @@ class App(tk.Tk):
         self.tree_el.bind("<<TreeviewSelect>>", self._on_tree_el)
         bf = ttk.Frame(f)
         bf.grid(row=1, column=0, columnspan=3, sticky="we", padx=6)
-        ttk.Button(bf, text="Add element (behind last)", command=self.add_element).pack(side="left", fill="x",
-                                                                                     expand=True)
-        ttk.Button(bf, text="Remove selected", command=self.remove_element).pack(side="left", fill="x",
-                                                                               expand=True)
+        ttk.Button(bf, text="Add element", command=self.add_element).pack(side="left", fill="x", expand=True)
+        ttk.Button(bf, text="Remove selected", command=self.remove_element).pack(side="left", fill="x", expand=True)
 
-        f = self._lf(p, "Selected element aerofoil", 3)
+        f = self._sec(p, "Selected element aerofoil", 2)
         self.v_el_name = tk.StringVar()
         self.v_el_kind = tk.StringVar()
         self.v_el_code = tk.StringVar()
@@ -314,24 +427,43 @@ class App(tk.Tk):
         self._row(f, 1, "Aerofoil type", self.v_el_kind, 16, "combo", AIRFOIL_KINDS, cmd=self._on_kind)
         self.cb_el_code = self._row(f, 2, "NACA code", self.v_el_code, 16, "ecombo", COMMON_NACA,
                                     cmd=self.apply_element, tip="4 or 5 digits")
-        self._row(f, 3, "Max thickness", self.v_el_cmt, 8, cmd=self.apply_element, tip="% chord (J / K-T)")
-        self._row(f, 4, "Max camber", self.v_el_cmc, 8, cmd=self.apply_element, tip="% chord (J / K-T)")
-        self._row(f, 5, "K-T trailing edge angle", self.v_el_kte, 8, cmd=self.apply_element, tip="deg (K-T only)")
-        ttk.Button(f, text="Import .dat (airfoiltools / UIUC)...", command=self.import_dat).grid(
-            row=6, column=0, columnspan=2, sticky="we", padx=6, pady=2)
-        ttk.Label(f, textvariable=self.v_el_dat, style="Small.TLabel").grid(row=6, column=2, sticky="w")
-        self._row(f, 7, "Inverted (downforce)", self.v_el_inv, kind="check")
+        self.fr_el_conf = ttk.Frame(f)
+        self.fr_el_conf.grid(row=3, column=0, columnspan=3, sticky="we")
+        self.fr_el_conf.columnconfigure(1, weight=1)
+        self._row(self.fr_el_conf, 0, "Max thickness", self.v_el_cmt, 8, cmd=self.apply_element, tip="% chord")
+        self._row(self.fr_el_conf, 1, "Max camber", self.v_el_cmc, 8, cmd=self.apply_element, tip="% chord")
+        self._row(self.fr_el_conf, 2, "Trailing edge angle", self.v_el_kte, 8, cmd=self.apply_element,
+                  tip="deg (K-T)")
+        bt = ttk.Button(f, text="Import .dat...", command=self.import_dat)
+        bt.grid(row=6, column=0, sticky="we", padx=6, pady=2)
+        tip(bt, "Selig or Lednicer .dat, e.g. from airfoiltools.com or UIUC. You can also drop it on the window.")
+        ttk.Label(f, textvariable=self.v_el_dat, style="Hint.TLabel").grid(row=6, column=1, columnspan=2, sticky="w")
+        self._row(f, 7, "Inverted (downforce)", self.v_el_inv, kind="check", cmd=self.apply_element)
         self._row(f, 8, "Trailing edge thickness", self.v_el_te, 8, cmd=self.apply_element, tip="mm, 0 = sharp")
         ttk.Button(f, text="Apply to element", style="Accent.TButton", command=self.apply_element).grid(
             row=9, column=0, columnspan=3, sticky="we", padx=6, pady=4)
-        ttk.Label(f, text="NACA 4-digit: MPTT (e.g. 6412)   NACA 5-digit: LPQTT (e.g. 23012, Q=1 reflex)\n"
-                          "Joukowski: cusped TE, set thickness + camber\n"
-                          "Karman-Trefftz: Joukowski with a finite TE angle",
-                  style="Small.TLabel", foreground="#555", wraplength=360).grid(row=10, column=0, columnspan=3,
-                                                                                sticky="w", padx=6)
-        ttk.Label(p, text="Tip: the chord, angle and position of each element are set per plane\n"
-                          "in the 'Section' tab or by dragging in the Side profile view.",
-                  style="Small.TLabel", foreground="#555").grid(row=4, column=0, sticky="w", padx=8, pady=6)
+
+        f = self._sec(p, "General", 3, open_=False)
+        self.v_wname = tk.StringVar()
+        self.v_npts = tk.StringVar()
+        self.v_side = tk.StringVar()
+        self.v_minclr = tk.StringVar()
+        self._row(f, 0, "Wing name", self.v_wname, 20, cmd=self.apply_general)
+        self._row(f, 1, "Side", self.v_side, 12, "combo", SIDES, cmd=self.apply_general)
+        self._row(f, 2, "Min ground clearance", self.v_minclr, 8, cmd=self.apply_general, tip="mm (NCR: 40)")
+        self._row(f, 3, "Points per surface", self.v_npts, 8, "spin", (30, 400, 10), cmd=self.apply_general,
+                  tip="x2 per profile")
+        ttk.Label(f, text="Rule checks (0 = off)", style="Head.TLabel").grid(row=4, column=0, columnspan=3, sticky="w",
+                                                                             padx=6, pady=(6, 0))
+        self.v_maxh = tk.StringVar()
+        self.v_maxw = tk.StringVar()
+        self.v_maxo = tk.StringVar()
+        self._row(f, 5, "Max height above ground", self.v_maxh, 8, cmd=self.apply_general, tip="mm (NCR: 900)")
+        self._row(f, 6, "Max overall width", self.v_maxw, 8, cmd=self.apply_general, tip="mm (rear wing: 950)")
+        self._row(f, 7, "Max overhang behind rear axle", self.v_maxo, 8, cmd=self.apply_general,
+                  tip="mm (rear wing)")
+        ttk.Button(f, text="Apply", command=self.apply_general).grid(row=8, column=0, columnspan=3,
+                                                                    sticky="we", padx=6, pady=3)
 
     # ================================================================ tab: planes
     def _tab_planes(self):
@@ -340,8 +472,8 @@ class App(tk.Tk):
         p = sf.inner
         p.columnconfigure(0, weight=1)
 
-        f = self._lf(p, "Profile planes (spanwise stations)", 0)
-        self.tree_st = ttk.Treeview(f, columns=("name", "role", "y"), show="headings", height=7)
+        f = self._sec(p, "Profile planes (spanwise stations)", 0)
+        self.tree_st = ttk.Treeview(f, columns=("name", "role", "y"), show="headings", height=6)
         for c, t, w in (("name", "Name", 130), ("role", "Role", 120), ("y", "Y [mm]", 70)):
             self.tree_st.heading(c, text=t)
             self.tree_st.column(c, width=w, anchor="w")
@@ -350,44 +482,18 @@ class App(tk.Tk):
         self.v_st_name = tk.StringVar()
         self.v_st_y = tk.StringVar()
         self._row(f, 1, "Name", self.v_st_name, 16, cmd=self.apply_station)
-        self._row(f, 2, "Distance from centreline", self.v_st_y, 10, cmd=self.apply_station, tip="mm (unsigned)")
-        ttk.Button(f, text="Apply name / Y", command=self.apply_station).grid(
-            row=3, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        self._row(f, 2, "Distance from centreline", self.v_st_y, 10, cmd=self.apply_station, tip="mm")
         bf = ttk.Frame(f)
-        bf.grid(row=4, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-        ttk.Button(bf, text="Add plane midway after selected", command=self.add_station_mid).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(bf, text="Add plane at Y...", command=self.add_station_at).pack(side="left", fill="x",
-                                                                                  expand=True)
+        bf.grid(row=3, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        ttk.Button(bf, text="Apply", command=self.apply_station).pack(side="left", fill="x", expand=True)
+        ttk.Button(bf, text="Add midway", command=self.add_station_mid).pack(side="left", fill="x", expand=True)
+        ttk.Button(bf, text="Add at Y...", command=self.add_station_at).pack(side="left", fill="x", expand=True)
         bf2 = ttk.Frame(f)
-        bf2.grid(row=5, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-        ttk.Button(bf2, text="Delete selected plane", command=self.delete_station).pack(side="left", fill="x",
-                                                                                      expand=True)
-        ttk.Button(bf2, text="Re-interpolate planes", command=self.reinterp).pack(
-            side="left", fill="x", expand=True)
-        ttk.Label(f, text="Midplane = profile at the inboard end (centreline by default).\n"
-                          "Endplate plane = profile next to the endplate.\n"
-                          "New planes copy the interpolated shape at their Y.",
-                  style="Small.TLabel", foreground="#555").grid(row=6, column=0, columnspan=3, sticky="w",
-                                                                padx=6, pady=3)
+        bf2.grid(row=4, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        ttk.Button(bf2, text="Delete plane", command=self.delete_station).pack(side="left", fill="x", expand=True)
+        ttk.Button(bf2, text="Re-interpolate planes", command=self.reinterp).pack(side="left", fill="x", expand=True)
 
-        f = self._lf(p, "Offset the midplane profile", 1)
-        self.v_off_dx = tk.StringVar(value="0")
-        self.v_off_dz = tk.StringVar(value="0")
-        self.v_off_da = tk.StringVar(value="0")
-        self.v_off_dy = tk.StringVar(value="0")
-        self._row(f, 0, "dX (rearward)", self.v_off_dx, 8, tip="mm")
-        self._row(f, 1, "dZ (up)", self.v_off_dz, 8, tip="mm")
-        self._row(f, 2, "d angle (all elements)", self.v_off_da, 8, tip="deg, about LE")
-        self._row(f, 3, "dY (move plane outboard)", self.v_off_dy, 8, tip="mm")
-        ttk.Button(f, text="Apply offset to midplane", command=self.offset_mid).grid(
-            row=4, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-        self.v_copy_dy = tk.StringVar(value="100")
-        self._row(f, 5, "Copy midplane outboard by", self.v_copy_dy, 8, tip="mm")
-        ttk.Button(f, text="Create offset copy of midplane profile", command=self.copy_mid).grid(
-            row=6, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-
-        f = self._lf(p, "Planform helper (midplane -> endplate)", 2)
+        f = self._sec(p, "Planform (sweep, dihedral, taper, twist)", 1, open_=False)
         self.v_pf_el = tk.StringVar(value="All elements")
         self.v_pf_sweep = tk.StringVar(value="0")
         self.v_pf_dih = tk.StringVar(value="0")
@@ -398,25 +504,38 @@ class App(tk.Tk):
         self._row(f, 2, "Dihedral", self.v_pf_dih, 8, tip="deg, - = droops to tip")
         self._row(f, 3, "Chord taper (tip/root)", self.v_pf_taper, 8)
         self._row(f, 4, "Twist (tip - root)", self.v_pf_twist, 8, tip="deg")
-        ttk.Button(f, text="Apply planform (sets endplate plane, re-interpolates)",
-                   command=self.apply_planform).grid(row=5, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        ttk.Button(f, text="Apply planform", command=self.apply_planform).grid(row=5, column=0, columnspan=3,
+                                                                              sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "Tip curl (span bends up / down into the endplate)", 3)
+        f = self._sec(p, "Tip curl (span bends up / down into the endplate)", 2, open_=False)
         self.v_tc_el = tk.StringVar(value="All elements")
         self.v_tc_start = tk.StringVar(value="520")
         self.v_tc_angle = tk.StringVar(value="60")
         self.v_tc_n = tk.StringVar(value="4")
         self.cb_tc_el = self._row(f, 0, "Element", self.v_tc_el, 16, "combo", ["All elements"])
-        self._row(f, 1, "Curl starts at |Y|", self.v_tc_start, 8, tip="mm from centreline")
+        self._row(f, 1, "Curl starts at |Y|", self.v_tc_start, 8, tip="mm")
         self._row(f, 2, "Curl angle at the endplate", self.v_tc_angle, 8, tip="deg, + up / - down")
         self._row(f, 3, "Planes along the curl", self.v_tc_n, 8, "spin", (1, 12, 1))
-        ttk.Button(f, text="Apply tip curl", style="Accent.TButton", command=self.apply_tip_curl).grid(
-            row=4, column=0, columnspan=3, sticky="we", padx=6, pady=3)
-        ttk.Label(f, text="The element's leading edge follows a circular arc from the start Y to the endplate "
-                          "plane and every section rolls with it - e.g. flaps +60 deg curling up into the "
-                          "endplate, main plane -25 deg rolling its tip down. Planes are added for you; run it "
-                          "once per element (Ctrl+Z to undo).", style="Small.TLabel", foreground="#555",
-                  wraplength=360).grid(row=5, column=0, columnspan=3, sticky="w", padx=6)
+        bt = ttk.Button(f, text="Apply tip curl", command=self.apply_tip_curl)
+        bt.grid(row=4, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        tip(bt, "The element's leading edge follows a circular arc from the start Y to the endplate plane and "
+                "every section rolls with it (e.g. flaps +60 deg into the endplate). Run once per element.")
+
+        f = self._sec(p, "Offset / copy the midplane profile", 3, open_=False)
+        self.v_off_dx = tk.StringVar(value="0")
+        self.v_off_dz = tk.StringVar(value="0")
+        self.v_off_da = tk.StringVar(value="0")
+        self.v_off_dy = tk.StringVar(value="0")
+        self._row(f, 0, "dX (rearward)", self.v_off_dx, 8, tip="mm")
+        self._row(f, 1, "dZ (up)", self.v_off_dz, 8, tip="mm")
+        self._row(f, 2, "d angle (all elements)", self.v_off_da, 8, tip="deg")
+        self._row(f, 3, "dY (move plane outboard)", self.v_off_dy, 8, tip="mm")
+        ttk.Button(f, text="Apply offset to midplane", command=self.offset_mid).grid(
+            row=4, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        self.v_copy_dy = tk.StringVar(value="100")
+        self._row(f, 5, "Copy midplane outboard by", self.v_copy_dy, 8, tip="mm")
+        ttk.Button(f, text="Create offset copy", command=self.copy_mid).grid(
+            row=6, column=0, columnspan=3, sticky="we", padx=6, pady=2)
 
     # ================================================================ tab: section
     def _tab_section(self):
@@ -425,47 +544,77 @@ class App(tk.Tk):
         p = sf.inner
         p.columnconfigure(0, weight=1)
 
-        f = self._lf(p, "Edit profile on plane", 0)
+        f = self._sec(p, "Profile on plane", 0)
         self.v_sec_st = tk.StringVar()
         self.v_sec_el = tk.StringVar()
         self.cb_sec_st = self._row(f, 0, "Plane", self.v_sec_st, 22, "combo", [], cmd=self._on_sec_station)
         self.cb_sec_el = self._row(f, 1, "Element", self.v_sec_el, 22, "combo", [], cmd=self._on_sec_elem)
-
-        f = self._lf(p, "Section parameters", 1)
         self.v_chord = tk.StringVar()
         self.v_angle = tk.StringVar()
         self.v_xle = tk.StringVar()
         self.v_zle = tk.StringVar()
         self.v_cam = tk.StringVar()
         self.v_thk = tk.StringVar()
+        self.v_curl = tk.StringVar()
         self.v_pivot = tk.StringVar(value=PIVOTS[0])
         self.v_allst = tk.BooleanVar(value=False)
-        self._row(f, 0, "Chord", self.v_chord, 10, cmd=self.apply_section, tip="mm")
-        self._row(f, 1, "Angle (TE up = +)", self.v_angle, 10, cmd=self.apply_section, tip="deg")
-        self._row(f, 2, "Leading edge X", self.v_xle, 10, cmd=self.apply_section, tip="mm")
-        self._row(f, 3, "Leading edge Z", self.v_zle, 10, cmd=self.apply_section, tip="mm above ground")
-        self._row(f, 4, "Camber scale", self.v_cam, 10, cmd=self.apply_section, tip="1 = as aerofoil")
-        self._row(f, 5, "Thickness scale", self.v_thk, 10, cmd=self.apply_section, tip="1 = as aerofoil")
-        self.v_curl = tk.StringVar()
-        self._row(f, 6, "Curl (roll about LE)", self.v_curl, 10, cmd=self.apply_section, tip="deg, + span up")
-        self._row(f, 7, "Rotate / scale about", self.v_pivot, 14, "combo", PIVOTS)
-        self._row(f, 8, "Apply changes to ALL planes", self.v_allst, kind="check", tip="(as deltas)")
+        self._row(f, 2, "Chord", self.v_chord, 10, cmd=self.apply_section, tip="mm")
+        self._row(f, 3, "Angle (TE up = +)", self.v_angle, 10, cmd=self.apply_section, tip="deg")
+        self._row(f, 4, "Leading edge X", self.v_xle, 10, cmd=self.apply_section, tip="mm")
+        self._row(f, 5, "Leading edge Z", self.v_zle, 10, cmd=self.apply_section, tip="mm above ground")
+        self._row(f, 6, "Apply to ALL planes", self.v_allst, kind="check", tip="(as deltas)")
         ttk.Button(f, text="Apply section", style="Accent.TButton", command=self.apply_section).grid(
-            row=9, column=0, columnspan=3, sticky="we", padx=6, pady=4)
+            row=7, column=0, columnspan=3, sticky="we", padx=6, pady=4)
+
+        f = self._sec(p, "Slot gaps (Snap)", 1)
+        self.fr_slots = ttk.Frame(f)
+        self.fr_slots.grid(row=0, column=0, columnspan=3, sticky="we")
+        self.slot_vars = []
+        bt = ttk.Button(f, text="Snap all planes to these gaps", command=self.snap_all_planes)
+        bt.grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        tip(bt, "Places every flap on EVERY plane at the gap / overlap shown above (this plane's values).")
+        ttk.Label(f, text="Gap = closest distance to the element in front, overlap = its TE X - this LE X. With Snap "
+                          "on, flaps keep these when anything in front of them moves, turns or changes chord.",
+                  style="Hint.TLabel", wraplength=390, justify="left").grid(row=2, column=0, columnspan=3, sticky="w",
+                                                                           padx=6)
+
+        f = self._sec(p, "More section options", 2, open_=False)
+        self._row(f, 0, "Camber scale", self.v_cam, 10, cmd=self.apply_section, tip="1 = as aerofoil")
+        self._row(f, 1, "Thickness scale", self.v_thk, 10, cmd=self.apply_section, tip="1 = as aerofoil")
+        self._row(f, 2, "Curl (roll about LE)", self.v_curl, 10, cmd=self.apply_section, tip="deg, + span up")
+        self._row(f, 3, "Rotate / scale about", self.v_pivot, 14, "combo", PIVOTS)
+        ttk.Button(f, text="Apply", command=self.apply_section).grid(row=4, column=0, columnspan=3, sticky="we",
+                                                                    padx=6, pady=2)
         ttk.Button(f, text="Copy this plane's profile to all planes", command=self.copy_section_all).grid(
-            row=10, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+            row=5, column=0, columnspan=3, sticky="we", padx=6, pady=2)
 
-        f = self._lf(p, "Slot placement (behind previous element)", 2)
-        self.v_gap = tk.StringVar(value="12")
-        self.v_ovl = tk.StringVar(value="15")
-        self._row(f, 0, "Slot gap", self.v_gap, 8, tip="mm (closest distance)")
-        self._row(f, 1, "Overlap", self.v_ovl, 8, tip="mm (prev TE x - this LE x)")
-        ttk.Button(f, text="Place selected element", command=self.place_elem).grid(
-            row=2, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-
-        f = self._lf(p, "Checks on this plane", 3)
-        self.txt_report = tk.Text(f, height=12, width=50, font=("Consolas", 8), wrap="none")
+        f = self._sec(p, "Checks", 3)
+        self.txt_report = tk.Text(f, height=13, width=52, font=("Consolas", 8), wrap="none")
         self.txt_report.grid(row=0, column=0, columnspan=3, sticky="we", padx=4, pady=3)
+
+    def _build_slot_rows(self):
+        for w in self.fr_slots.winfo_children():
+            w.destroy()
+        self.slot_vars = []
+        m = self.model
+        if m.n_elem() < 2:
+            ttk.Label(self.fr_slots, text="(single element - no slots)", style="Hint.TLabel").grid(
+                row=0, column=0, sticky="w", padx=6)
+            return
+        ttk.Label(self.fr_slots, text="Slot", style="Small.TLabel").grid(row=0, column=0, sticky="w", padx=6)
+        ttk.Label(self.fr_slots, text="Gap [mm]", style="Small.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(self.fr_slots, text="Overlap [mm]", style="Small.TLabel").grid(row=0, column=2, sticky="w")
+        for ei in range(1, m.n_elem()):
+            vg, vo = tk.StringVar(), tk.StringVar()
+            ttk.Label(self.fr_slots, text=f"{m.elements[ei - 1].name} -> {m.elements[ei].name}").grid(
+                row=ei, column=0, sticky="w", padx=6, pady=1)
+            eg = ttk.Entry(self.fr_slots, textvariable=vg, width=8)
+            eg.grid(row=ei, column=1, sticky="w", padx=2)
+            eo = ttk.Entry(self.fr_slots, textvariable=vo, width=8)
+            eo.grid(row=ei, column=2, sticky="w", padx=2)
+            for e in (eg, eo):
+                e.bind("<Return>", lambda ev, k=ei: self.set_slot(k))
+            self.slot_vars.append((ei, vg, vo))
 
     # ================================================================ tab: endplate
     def _tab_endplate(self):
@@ -480,7 +629,7 @@ class App(tk.Tk):
             self.ep_vars[key] = v
             return v
 
-        f = self._lf(p, "Endplate", 0)
+        f = self._sec(p, "Endplate", 0)
         self._row(f, 0, "Enabled", ev("enabled", "b"), kind="check", cmd=self.apply_endplate)
         self._row(f, 1, "Shape", ev("shape"), 12, "combo", EP_SHAPES, cmd=self.apply_endplate)
         rows = [("x_front", "Front X (bottom)", "mm"), ("x_rear", "Rear X (bottom)", "mm"),
@@ -489,29 +638,21 @@ class App(tk.Tk):
                 ("rear_rake", "Rear edge rake", "deg, + leans back"),
                 ("corner_r", "Corner radius", "mm"), ("thickness", "Thickness", "mm (outboard)"),
                 ("y_gap", "Gap outboard of last profile", "mm")]
-        for i, (k, lab, tip) in enumerate(rows):
-            self._row(f, 2 + i, lab, ev(k), 9, cmd=self.apply_endplate, tip=tip)
+        for i, (k, lab, unit) in enumerate(rows):
+            self._row(f, 2 + i, lab, ev(k), 9, cmd=self.apply_endplate, tip=unit)
         ttk.Button(f, text="Apply endplate", style="Accent.TButton", command=self.apply_endplate).grid(
             row=12, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "Auto-fit to the endplate-plane profiles", 1)
+        f = self._sec(p, "Fit around the profiles", 1)
         for i, (k, lab) in enumerate([("margin_front", "Margin ahead of LE"), ("margin_rear", "Margin behind TE"),
                                       ("margin_top", "Margin above top")]):
             self._row(f, i, lab, ev(k), 9, tip="mm")
-        ttk.Button(f, text="Auto-fit endplate", command=self.autofit_ep).grid(
-            row=3, column=0, columnspan=3, sticky="we", padx=6, pady=3)
+        self._row(f, 3, "Keep fitted while editing", ev("auto_fit", "b"), kind="check", cmd=self.apply_endplate,
+                  tip="(snap to fit)")
+        ttk.Button(f, text="Auto-fit endplate now", command=self.autofit_ep).grid(
+            row=4, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "Freeform outline", 2)
-        ttk.Button(f, text="Convert to Custom (editable corner points)", command=self.ep_to_custom).grid(
-            row=0, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-        self.v_ep_edit = tk.BooleanVar(value=False)
-        self._row(f, 1, "Drag corner points in Side view", self.v_ep_edit, kind="check",
-                  cmd=lambda: self.redraw_side())
-        ttk.Label(f, text="Custom mode: drag points; double-click an edge to add a point;\n"
-                          "right-click a point to delete it.", style="Small.TLabel",
-                  foreground="#555").grid(row=2, column=0, columnspan=3, sticky="w", padx=6)
-
-        f = self._lf(p, "Plan shape - outwash around the front tyre", 3)
+        f = self._sec(p, "Plan shape - outwash around the front tyre", 2, open_=False)
         self.v_ep_preset = tk.StringVar(value="Flat")
         self._row(f, 0, "Preset", self.v_ep_preset, 26, "combo", list(EP_PLAN_PRESETS), cmd=self.apply_ep_preset)
         prow = [("toe_angle", "Toe-out angle", "deg, + = rear outboard"),
@@ -521,21 +662,27 @@ class App(tk.Tk):
                 ("front_curve_offset", "Front curve offset at LE", "mm, + = outboard"),
                 ("front_curve_end", "Front curve ends at", "% length"),
                 ("cant_angle", "Cant (lean) angle", "deg, + = top outboard")]
-        for i, (k, lab, tip) in enumerate(prow):
-            self._row(f, 1 + i, lab, ev(k), 9, cmd=self.apply_endplate, tip=tip)
+        for i, (k, lab, unit) in enumerate(prow):
+            self._row(f, 1 + i, lab, ev(k), 9, cmd=self.apply_endplate, tip=unit)
         self._row(f, 8, "Plan section", ev("section"), 22, "combo", EP_SECTIONS, cmd=self.apply_endplate)
         self._row(f, 9, "Loft sections exported", ev("n_slices"), 9, cmd=self.apply_endplate, tip="count")
-        self._row(f, 10, "Tip extension for trimming", ev("extend_tips", "b"), kind="check", cmd=self.apply_endplate)
-        self._row(f, 11, "Extension past face", ev("tip_margin"), 9, cmd=self.apply_endplate, tip="mm")
+        self._row(f, 10, "Run wing tips into the endplate", ev("extend_tips", "b"), kind="check",
+                  cmd=self.apply_endplate, tip="(trimmed, STEP)")
+        self._row(f, 11, "Curves: tip extension past face", ev("tip_margin"), 9, cmd=self.apply_endplate, tip="mm")
         ttk.Button(f, text="Apply plan shape", style="Accent.TButton", command=self.apply_endplate).grid(
             row=12, column=0, columnspan=3, sticky="we", padx=6, pady=3)
-        ttk.Label(f, text="Toe-out and a rear 'kick' turn the flow outboard around the front tyre. "
-                          "Curves are smooth (tangent to the flat front part). The Plan view shows the shape; "
-                          "tip gaps to the curved face are listed in Section > Checks.",
-                  style="Small.TLabel", foreground="#555", wraplength=360).grid(row=13, column=0, columnspan=3,
-                                                                                sticky="w", padx=6)
 
-        f = self._lf(p, "Footplate", 4)
+        f = self._sec(p, "Freeform outline", 3, open_=False)
+        ttk.Button(f, text="Convert to Custom (editable corner points)", command=self.ep_to_custom).grid(
+            row=0, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        self.v_ep_edit = tk.BooleanVar(value=False)
+        self._row(f, 1, "Drag corner points in Side view", self.v_ep_edit, kind="check",
+                  cmd=lambda: self.redraw_side())
+        ttk.Label(f, text="Drag points (Snap: 1 mm grid, lines up with the neighbours); double-click an edge to add "
+                          "a point; right-click a point to delete it.", style="Hint.TLabel", wraplength=380).grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=6)
+
+        f = self._sec(p, "Footplate", 4, open_=False)
         self._row(f, 0, "Add footplate", ev("footplate", "b"), kind="check", cmd=self.apply_endplate)
         for i, (k, lab) in enumerate([("fp_inboard", "Width inboard of endplate"),
                                       ("fp_outboard", "Width outboard of endplate"),
@@ -546,72 +693,29 @@ class App(tk.Tk):
         ttk.Button(f, text="Apply footplate", command=self.apply_endplate).grid(
             row=6, column=0, columnspan=3, sticky="we", padx=6, pady=3)
 
-        f = self._lf(p, "Ride height", 5)
+        f = self._sec(p, "Ride height", 5, open_=False)
         self.v_rh = tk.StringVar(value="100")
-        self._row(f, 0, "Set ride height to", self.v_rh, 9, tip="mm (endplate bottom)")
-        ttk.Button(f, text="Move whole wing to this ride height", command=self.set_rh).grid(
+        self._row(f, 0, "Set endplate bottom to", self.v_rh, 9, tip="mm above ground")
+        ttk.Button(f, text="Move the whole wing", command=self.set_rh).grid(
             row=1, column=0, columnspan=3, sticky="we", padx=6, pady=3)
-        ttk.Label(f, text="Seminar runs: 75 / 100 / 120 mm (endplate bottom to ground).",
-                  style="Small.TLabel", foreground="#555").grid(row=2, column=0, columnspan=3, sticky="w", padx=6)
 
-    # ================================================================ tab: path
-    def _tab_path(self):
-        sf = ScrollFrame(self.nb_left)
-        self.nb_left.add(sf, text="Sweep path")
-        p = sf.inner
-        p.columnconfigure(0, weight=1)
-        f = self._lf(p, "Sweep path / guide curves", 0)
-        self.v_pref = tk.StringVar()
-        self.v_pcust = tk.StringVar()
-        self.v_ptype = tk.StringVar()
-        self.v_pdens = tk.StringVar()
-        self.v_pguides = tk.BooleanVar()
-        self.v_pshow = tk.BooleanVar(value=True)
-        self._row(f, 0, "Path through", self.v_pref, 20, "combo", PATH_REFS, cmd=self.apply_path)
-        self._row(f, 1, "Custom chord %", self.v_pcust, 8, cmd=self.apply_path, tip="%")
-        self._row(f, 2, "Path type", self.v_ptype, 26, "combo", PATH_TYPES, cmd=self.apply_path)
-        self._row(f, 3, "Resample to N points", self.v_pdens, 8, "spin", (0, 500, 5), cmd=self.apply_path,
-                  tip="0 = per plane")
-        self._row(f, 4, "Export LE / TE guide curves", self.v_pguides, kind="check", cmd=self.apply_path)
-        self._row(f, 5, "Show paths in views", self.v_pshow, kind="check", cmd=self.apply_path)
-        ttk.Button(f, text="Apply", command=self.apply_path).grid(row=6, column=0, columnspan=3, sticky="we",
-                                                                 padx=6, pady=3)
-        ttk.Label(p, text=(
-            "How the sweep is built in SolidWorks:\n"
-            "  Profile  = midplane profile of an element (sketch)\n"
-            "  Path     = Path_E#  (through the chosen chord point)\n"
-            "  Guides   = Guide_E#_LE and Guide_E#_TE\n"
-            "The guides make the swept profile follow the chord,\n"
-            "twist, sweep and dihedral you set on every plane.\n\n"
-            "Spline: SolidWorks fits a smooth curve through the\n"
-            "planes. Straight: only midplane and endplate planes are\n"
-            "used (in-between planes are ignored for the path)."),
-            style="Small.TLabel", foreground="#444", justify="left").grid(row=1, column=0, sticky="w",
-                                                                          padx=8, pady=6)
-
-    # ================================================================ tab: export
+    # ================================================================ tab: export (+ sweep path)
     def _tab_export(self):
         sf = ScrollFrame(self.nb_left)
         self.nb_left.add(sf, text="Export")
         p = sf.inner
         p.columnconfigure(0, weight=1)
-        f = self._lf(p, "Output", 0)
+        top = ttk.Frame(p)
+        top.grid(row=0, column=0, sticky="we", padx=6, pady=(6, 2))
+        top.columnconfigure(0, weight=1)
         self.v_dir = tk.StringVar()
-        ttk.Label(f, text="Folder").grid(row=0, column=0, sticky="w", padx=6)
-        ttk.Button(f, text="Browse...", command=self.browse_dir).grid(row=0, column=1, columnspan=2,
-                                                                       sticky="e", padx=6)
-        ttk.Entry(f, textvariable=self.v_dir).grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=2)
-        self.v_units = tk.StringVar()
-        self.v_dec = tk.StringVar()
-        self.v_delim = tk.StringVar()
-        self.v_closete = tk.BooleanVar()
-        self._row(f, 2, "Units", self.v_units, 8, "combo", ["mm", "m"])
-        self._row(f, 3, "Decimals", self.v_dec, 8, "spin", (1, 8, 1))
-        self._row(f, 4, "Delimiter", self.v_delim, 8, "combo", ["Tab", "Space", "Comma"])
-        self._row(f, 5, "Close blunt TE (repeat 1st point)", self.v_closete, kind="check",
-                  )
+        ttk.Label(top, text="Export folder").grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.v_dir).grid(row=1, column=0, sticky="we")
+        ttk.Button(top, text="Browse...", command=self.browse_dir).grid(row=1, column=1, padx=(4, 0))
+        self.bt_export = ttk.Button(p, text="EXPORT WING", style="Big.TButton", command=self.do_export)
+        self.bt_export.grid(row=1, column=0, sticky="we", padx=8, pady=6)
 
-        f = self._lf(p, "Place in car coordinates", 1)
+        f = self._sec(p, "Place in car coordinates", 2)
         self.v_place = tk.StringVar()
         self._row(f, 0, "Placement", self.v_place, 30, "combo", PLACE_MODES, cmd=self._on_place_mode)
         self.fr_off = ttk.Frame(f)
@@ -632,31 +736,78 @@ class App(tk.Tk):
         self.v_cfh = tk.StringVar()
         self.v_cxdir = tk.StringVar()
         self.v_wgap = tk.StringVar()
-        ttk.Label(self.fr_car, text="Car front point = nose tip on the centreline, in the car CAD's\n"
-                                    "coordinates (measured from the car's origin).",
-                  style="Small.TLabel", foreground="#555").grid(row=0, column=0, columnspan=3, sticky="w", padx=6)
+        ttk.Label(self.fr_car, text="Car front point = nose tip on the centreline, in the car CAD's coordinates.",
+                  style="Hint.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", padx=6)
         self._row(self.fr_car, 1, "Car front point X", self.v_cfx, 10, cmd=self.update_placement, tip="mm")
         self._row(self.fr_car, 2, "Car front point Y", self.v_cfy, 10, cmd=self.update_placement,
                   tip="mm (centreline)")
         self._row(self.fr_car, 3, "Car front point Z", self.v_cfz, 10, cmd=self.update_placement, tip="mm")
-        self._row(self.fr_car, 4, "That point's height above ground", self.v_cfh, 10, cmd=self.update_placement,
-                  tip="mm")
+        self._row(self.fr_car, 4, "That point above the ground", self.v_cfh, 10, cmd=self.update_placement, tip="mm")
         self._row(self.fr_car, 5, "Car axis direction", self.v_cxdir, 20, "combo", CAR_X_DIRS,
                   cmd=self.update_placement)
         self._row(self.fr_car, 6, "Wing front behind car front", self.v_wgap, 10, cmd=self.update_placement,
                   tip="mm (- = ahead)")
-        ttk.Button(f, text="Update placement preview", command=self.update_placement).grid(
-            row=3, column=0, columnspan=3, sticky="we", padx=6, pady=2)
+        self.fr_axle = ttk.Frame(f)
+        self.fr_axle.grid(row=3, column=0, columnspan=3, sticky="we")
+        self.fr_axle.columnconfigure(1, weight=1)
+        self.v_rax = tk.StringVar()
+        self.v_ray = tk.StringVar()
+        self.v_raz = tk.StringVar()
+        self.v_rah = tk.StringVar()
+        self.v_rgap = tk.StringVar()
+        self.v_cxdir2 = tk.StringVar()
+        ttk.Label(self.fr_axle, text="Rear axle point = rear wheel axis on the car centreline (car CAD coords).",
+                  style="Hint.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", padx=6)
+        self._row(self.fr_axle, 1, "Rear axle X", self.v_rax, 10, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_axle, 2, "Rear axle Y", self.v_ray, 10, cmd=self.update_placement, tip="mm (centreline)")
+        self._row(self.fr_axle, 3, "Rear axle Z", self.v_raz, 10, cmd=self.update_placement, tip="mm")
+        self._row(self.fr_axle, 4, "Axle height above ground", self.v_rah, 10, cmd=self.update_placement,
+                  tip="mm (~ tyre radius)")
+        self._row(self.fr_axle, 5, "Car axis direction", self.v_cxdir2, 20, "combo", CAR_X_DIRS,
+                  cmd=self.update_placement)
+        self._row(self.fr_axle, 6, "Wing rear behind rear axle", self.v_rgap, 10, cmd=self.update_placement,
+                  tip="mm (overhang)")
+        bt = ttk.Button(self.fr_axle, text="Take centreline + ground from the car front point",
+                        command=self.axle_from_front)
+        bt.grid(row=7, column=0, columnspan=3, sticky="we", padx=6, pady=2)
         self.v_place_info = tk.StringVar()
         ttk.Label(f, textvariable=self.v_place_info, font=("Consolas", 8), justify="left").grid(
-            row=4, column=0, columnspan=3, sticky="w", padx=6, pady=3)
+            row=5, column=0, columnspan=3, sticky="w", padx=6, pady=3)
 
-        f = self._lf(p, "Include", 2)
+        f = self._sec(p, "SolidWorks sweep path and guide curves", 3, open_=False)
+        self.v_pref = tk.StringVar()
+        self.v_pcust = tk.StringVar()
+        self.v_ptype = tk.StringVar()
+        self.v_pdens = tk.StringVar()
+        self.v_pguides = tk.BooleanVar()
+        self.v_pshow = tk.BooleanVar(value=True)
+        self._row(f, 0, "Path through", self.v_pref, 20, "combo", PATH_REFS, cmd=self.apply_path)
+        self._row(f, 1, "Custom chord %", self.v_pcust, 8, cmd=self.apply_path, tip="%")
+        self._row(f, 2, "Path type", self.v_ptype, 26, "combo", PATH_TYPES, cmd=self.apply_path)
+        self._row(f, 3, "Resample to N points", self.v_pdens, 8, "spin", (0, 500, 5), cmd=self.apply_path,
+                  tip="0 = per plane")
+        self._row(f, 4, "Export LE / TE guide curves", self.v_pguides, kind="check", cmd=self.apply_path)
+        self._row(f, 5, "Show paths in views", self.v_pshow, kind="check", cmd=self.apply_path)
+        ttk.Label(f, text="Sweep: profile = midplane sketch, path = Path_E#, guides = Guide_E#_LE / _TE.\n"
+                          "Spline uses every plane; Straight only the midplane and endplate planes.",
+                  style="Hint.TLabel", justify="left").grid(row=6, column=0, columnspan=3, sticky="w", padx=6)
+
+        f = self._sec(p, "File format", 4, open_=False)
+        self.v_units = tk.StringVar()
+        self.v_dec = tk.StringVar()
+        self.v_delim = tk.StringVar()
+        self.v_closete = tk.BooleanVar()
+        self._row(f, 0, "Units", self.v_units, 8, "combo", ["mm", "m"])
+        self._row(f, 1, "Decimals", self.v_dec, 8, "spin", (1, 8, 1))
+        self._row(f, 2, "Delimiter", self.v_delim, 8, "combo", ["Tab", "Space", "Comma"])
+        self._row(f, 3, "Close blunt TE (repeat 1st point)", self.v_closete, kind="check")
+
+        f = self._sec(p, "Include", 5, open_=False)
         self.ex_vars = {}
         for i, (k, lab) in enumerate([("profiles", "Profiles (every plane x element)"),
                                       ("endplate", "Endplate outlines"), ("footplate", "Footplate outlines"),
                                       ("paths", "Sweep paths (+ guides if enabled)"),
-                                      ("json", "Project file (.fwd.json)"), ("csv", "Section table (.csv)"),
+                                      ("json", "Project file (.fwd.json - all parts)"), ("csv", "Section table (.csv)"),
                                       ("readme", "SolidWorks import guide (.txt)"),
                                       ("all_curves", "all_curves folder (every curve, for macros)"),
                                       ("macro", "SolidWorks import macro (.swb + .bas)"),
@@ -667,10 +818,8 @@ class App(tk.Tk):
         self.v_step_both = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="STEP: both sides (full wing, mirrored)", variable=self.v_step_both).grid(
             row=20, column=0, columnspan=3, sticky="w", padx=22)
-        ttk.Button(p, text="EXPORT POINT CLOUDS", style="Accent.TButton", command=self.do_export).grid(
-            row=3, column=0, sticky="we", padx=10, pady=8, ipady=6)
-        self.txt_export = tk.Text(p, height=12, width=50, font=("Consolas", 8), wrap="none")
-        self.txt_export.grid(row=4, column=0, sticky="we", padx=8, pady=4)
+        self.txt_export = tk.Text(p, height=10, width=50, font=("Consolas", 8), wrap="none")
+        self.txt_export.grid(row=6, column=0, sticky="we", padx=8, pady=4)
 
     # ================================================================ views
     def _toolbar(self, canvas, frame):
@@ -684,25 +833,55 @@ class App(tk.Tk):
         name = getattr(m, "name", str(m))
         return name not in ("", "NONE")
 
+
     def _view_side(self):
         fr = ttk.Frame(self.nb_view)
-        self.nb_view.add(fr, text="Side profile (X-Z)")
+        self.nb_view.add(fr, text="Side view (X-Z)")
         top = ttk.Frame(fr)
         top.pack(fill="x")
-        ttk.Label(top, text="Plane:", style="Head.TLabel").pack(side="left", padx=(6, 2))
+        # ---- wing bar
+        self.fr_side_wing = ttk.Frame(top)
+        ttk.Label(self.fr_side_wing, text="Plane:", style="Head.TLabel").pack(side="left", padx=(6, 2))
         self.v_side_st = tk.StringVar()
-        self.cb_side_st = ttk.Combobox(top, textvariable=self.v_side_st, width=28, state="readonly")
+        self.cb_side_st = ttk.Combobox(self.fr_side_wing, textvariable=self.v_side_st, width=26, state="readonly")
         self.cb_side_st.pack(side="left", padx=2)
         self.cb_side_st.bind("<<ComboboxSelected>>", lambda e: self._select_station_name(self.v_side_st.get()))
-        ttk.Button(top, text="<", width=3, command=lambda: self._step_station(-1)).pack(side="left")
-        ttk.Button(top, text=">", width=3, command=lambda: self._step_station(1)).pack(side="left")
+        ttk.Button(self.fr_side_wing, text="<", width=3, command=lambda: self._step_station(-1)).pack(side="left")
+        ttk.Button(self.fr_side_wing, text=">", width=3, command=lambda: self._step_station(1)).pack(side="left")
+        ttk.Separator(self.fr_side_wing, orient="vertical").pack(side="left", fill="y", padx=6)
+        self.v_snap = tk.BooleanVar(value=True)
+        cb = ttk.Checkbutton(self.fr_side_wing, text="Snap", variable=self.v_snap, command=self._on_snap_toggle)
+        cb.pack(side="left")
+        tip(cb, "Snap: flaps keep their slot gap / overlap (drag slides them along the slot), angles and chords "
+                "move in clean steps, the main element catches the clearance line. Ctrl+drag = free move.")
+        ttk.Label(self.fr_side_wing, text="gap").pack(side="left", padx=(6, 1))
+        self.v_tb_gap = tk.StringVar()
+        self.e_tb_gap = ttk.Entry(self.fr_side_wing, textvariable=self.v_tb_gap, width=6)
+        self.e_tb_gap.pack(side="left")
+        ttk.Label(self.fr_side_wing, text="overlap").pack(side="left", padx=(6, 1))
+        self.v_tb_ovl = tk.StringVar()
+        self.e_tb_ovl = ttk.Entry(self.fr_side_wing, textvariable=self.v_tb_ovl, width=6)
+        self.e_tb_ovl.pack(side="left")
+        ttk.Label(self.fr_side_wing, text="mm", style="Hint.TLabel").pack(side="left", padx=(2, 0))
+        for e in (self.e_tb_gap, self.e_tb_ovl):
+            e.bind("<Return>", lambda ev: self.set_slot(self.sel_elem, from_toolbar=True))
+            tip(e, "Slot of the SELECTED flap (behind the element in front of it). Type a value + Enter: the flap "
+                   "snaps there (all planes if 'Apply to ALL planes' is ticked in the Section tab).")
         self.v_ghost = tk.BooleanVar(value=True)
         self.v_show_ep = tk.BooleanVar(value=True)
         self.v_show_gap = tk.BooleanVar(value=True)
-        for txt, var in (("Ghost other planes", self.v_ghost), ("Endplate", self.v_show_ep),
-                         ("Gap dims", self.v_show_gap)):
-            ttk.Checkbutton(top, text=txt, variable=var, command=lambda: self.redraw_side()).pack(side="left",
-                                                                                                padx=4)
+        check_menu(self.fr_side_wing, "Show ▾", [("Other planes (ghost)", self.v_ghost),
+                                                     ("Endplate", self.v_show_ep), ("Gap dimensions", self.v_show_gap)],
+                   command=lambda: self.redraw_side()).pack(side="left", padx=8)
+        # ---- nose bar
+        self.fr_side_nose = ttk.Frame(top)
+        self.v_n_ghost = tk.BooleanVar(value=True)
+        self.v_n_secs = tk.BooleanVar(value=True)
+        self.v_n_guides = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.fr_side_nose, text="Snap", variable=self.v_snap).pack(side="left", padx=6)
+        check_menu(self.fr_side_nose, "Show ▾", [("Front wing (grey)", self.v_n_ghost),
+                                                     ("Loft sections", self.v_n_secs), ("Side key line", self.v_n_guides)],
+                   command=lambda: self.nose_after_edit(light=True)).pack(side="left", padx=4)
         ttk.Button(top, text="Fit view", command=lambda: self.redraw_side(fit=True)).pack(side="right", padx=4)
 
         self.fig_side = Figure(figsize=(8, 6), dpi=100)
@@ -711,9 +890,8 @@ class App(tk.Tk):
         self.cv_side = FigureCanvasTkAgg(self.fig_side, master=fr)
         self.tb_side = self._toolbar(self.cv_side, fr)
         self.tb_side.pack(side="bottom", fill="x")
-        ttk.Label(fr, text="Click = select element | drag = move (Shift = one axis) | wheel = angle (Shift fine) | "
-                           "Ctrl+wheel = chord | arrows = nudge 1 mm (Shift 0.1) | Ctrl+Z undo",
-                  style="Small.TLabel", foreground="#555").pack(side="bottom", fill="x", padx=6)
+        self.lbl_side_hint = ttk.Label(fr, text="", style="Hint.TLabel")
+        self.lbl_side_hint.pack(side="bottom", fill="x", padx=6)
         self.cv_side.get_tk_widget().pack(fill="both", expand=True)
         self.cv_side.mpl_connect("button_press_event", self.on_side_press)
         self.cv_side.mpl_connect("motion_notify_event", self.on_side_motion)
@@ -726,43 +904,35 @@ class App(tk.Tk):
         self.nb_view.add(fr, text="3D view")
         top = ttk.Frame(fr)
         top.pack(fill="x")
-        ttk.Button(top, text="Update 3D", command=lambda: self.redraw_3d(force=True)).pack(side="left", padx=4)
+        ttk.Button(top, text="Update", command=lambda: self.redraw_3d(force=True)).pack(side="left", padx=4)
+        ttk.Button(top, text="Views (Space)", command=lambda: self.show_view_selector()).pack(side="left")
+        ttk.Button(top, text="Fit (F)", command=self.v3_fit).pack(side="left", padx=2)
         self.v3_surf = tk.BooleanVar(value=True)
         self.v3_prof = tk.BooleanVar(value=True)
         self.v3_path = tk.BooleanVar(value=True)
         self.v3_ep = tk.BooleanVar(value=True)
         self.v3_mirror = tk.BooleanVar(value=False)
         self.v3_ground = tk.BooleanVar(value=True)
-        for txt, var in (("Surfaces", self.v3_surf), ("Profiles", self.v3_prof), ("Paths", self.v3_path),
-                         ("Endplate", self.v3_ep), ("Mirror other side", self.v3_mirror),
-                         ("Ground", self.v3_ground)):
-            ttk.Checkbutton(top, text=txt, variable=var, command=lambda: self.redraw_3d(force=True)).pack(
-                side="left", padx=4)
-        ttk.Label(top, text="Span res.").pack(side="left", padx=(10, 2))
+        self.v3_axes = tk.BooleanVar(value=True)
+        self.v3_other = tk.BooleanVar(value=False)
+        check_menu(top, "Show ▾", [("Surfaces", self.v3_surf), ("Profiles / sections", self.v3_prof),
+                                       ("Paths / guides", self.v3_path), ("Endplate", self.v3_ep),
+                                       ("Mirror other side (wings)", self.v3_mirror), (None, None),
+                                       ("Other parts of the car (grey)", self.v3_other), (None, None),
+                                       ("Ground", self.v3_ground), ("Axes", self.v3_axes)],
+                   command=lambda: self.redraw_3d(force=True)).pack(side="left", padx=8)
+        ttk.Label(top, text="Detail").pack(side="left", padx=(10, 2))
         self.v3_res = tk.StringVar(value="8")
         sp = ttk.Spinbox(top, from_=2, to=40, width=4, textvariable=self.v3_res,
                          command=lambda: self.redraw_3d(force=True))
         sp.pack(side="left")
-        self.v3_axes = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="Axes", variable=self.v3_axes, command=lambda: self.redraw_3d(force=True)).pack(
-            side="left", padx=4)
-        bar = ttk.Frame(fr)
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Views (Space)", command=lambda: self.show_view_selector()).pack(side="left", padx=4)
-        ttk.Button(bar, text="Zoom to fit (F)", command=self.v3_fit).pack(side="left")
-        ttk.Button(bar, text="Zoom +", width=7, command=lambda: self.v3_zoom_by(1.25)).pack(side="left")
-        ttk.Button(bar, text="Zoom -", width=7, command=lambda: self.v3_zoom_by(1 / 1.25)).pack(side="left")
-        ttk.Button(bar, text="Tilt <", width=7, command=lambda: self.v3_roll_by(-15)).pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="Tilt >", width=7, command=lambda: self.v3_roll_by(15)).pack(side="left")
-        for name in ("Isometric", "Top", "Right", "Front"):
-            ttk.Button(bar, text=name, width=9, command=lambda n=name: self.v3_std_view(n)).pack(side="right")
         self.fig_3d = Figure(figsize=(8, 6), dpi=100)
         self.ax_3d = self.fig_3d.add_subplot(111, projection="3d")
         self.fig_3d.subplots_adjust(left=0, right=1, top=1, bottom=0)
         self.cv_3d = FigureCanvasTkAgg(self.fig_3d, master=fr)
-        ttk.Label(fr, text="Middle/left drag = rotate | Ctrl+middle or right drag = pan | wheel = zoom | "
-                           "Alt+drag = tilt | Space = views | F = fit | arrows = rotate",
-                  style="Small.TLabel", foreground="#555").pack(side="bottom", fill="x", padx=6)
+        ttk.Label(fr, text="Drag = rotate | right drag = pan | wheel = zoom | Alt+drag or Q/E = tilt | "
+                           "Space = views | F = fit | arrows = rotate", style="Hint.TLabel").pack(side="bottom",
+                                                                                                fill="x", padx=6)
         self.cv_3d.get_tk_widget().pack(fill="both", expand=True)
         self._v3 = {"elev": 25.0, "azim": -125.0, "roll": 0.0, "pos": [0.0, 0.0, 1.0, 1.0]}
         self._v3_base = (np.zeros(3), np.ones(3))
@@ -773,6 +943,12 @@ class App(tk.Tk):
                        ("key_press_event", self.on3_key)):
             self.cv_3d.mpl_connect(ev, fn)
 
+    def _v3_res_value(self):
+        try:
+            return max(2, int(float(self.v3_res.get())))
+        except ValueError:
+            return 8
+
     def _view_plan(self):
         fr = ttk.Frame(self.nb_view)
         self.nb_view.add(fr, text="Plan view (X-Y)")
@@ -782,10 +958,20 @@ class App(tk.Tk):
         self.cv_plan = FigureCanvasTkAgg(self.fig_plan, master=fr)
         tb = self._toolbar(self.cv_plan, fr)
         tb.pack(side="bottom", fill="x")
-        ttk.Label(fr, text="Click near a plane line to make it the active plane.", style="Small.TLabel",
-                  foreground="#555").pack(side="bottom", fill="x", padx=6)
         self.cv_plan.get_tk_widget().pack(fill="both", expand=True)
         self.cv_plan.mpl_connect("button_press_event", self.on_plan_press)
+
+    def _view_front(self):
+        fr = ttk.Frame(self.nb_view)
+        self.fr_front = fr
+        self.nb_view.add(fr, text="Front view (Y-Z)")
+        self.fig_front = Figure(figsize=(8, 6), dpi=100)
+        self.ax_front = self.fig_front.add_subplot(111)
+        self.fig_front.subplots_adjust(left=0.08, right=0.98, top=0.94, bottom=0.08)
+        self.cv_front = FigureCanvasTkAgg(self.fig_front, master=fr)
+        tb = self._toolbar(self.cv_front, fr)
+        tb.pack(side="bottom", fill="x")
+        self.cv_front.get_tk_widget().pack(fill="both", expand=True)
 
     def _on_view_tab(self):
         idx = self.nb_view.index("current")
@@ -793,31 +979,48 @@ class App(tk.Tk):
             self.redraw_3d(force=True)
         elif idx == 2:
             self.redraw_plan()
+        elif idx == 3:
+            self.redraw_front()
 
-    # ================================================================ undo
+    # ================================================================ undo (whole project)
+    def _snapshot(self):
+        return json.dumps({"project": self.project.to_dict(), "part": self.part})
+
     def push_undo(self, tag=None):
         now = time.time()
         if tag is not None and tag == self._last_undo_tag and now - self._last_undo_time < 1.2:
             self._last_undo_time = now
             return
         self._last_undo_tag, self._last_undo_time = tag, now
-        self._undo.append(json.dumps(self.model.to_dict()))
+        self._undo.append(self._snapshot())
         if len(self._undo) > 150:
             self._undo.pop(0)
         self._redo.clear()
 
     def _restore(self, snap):
+        d = json.loads(snap)
         name = self.cur_station.name
-        self.model.from_dict(json.loads(snap))
-        self.cur_station = next((s for s in self.model.stations if s.name == name), self.model.mid())
-        self.sel_elem = min(self.sel_elem, self.model.n_elem() - 1)
-        self.refresh_all()
+        self.project.from_dict(d["project"])
+        part = d.get("part", self.part)
+        if part in ("front", "rear"):
+            self.model = self.project.part(part)
+            self.cur_station = next((s for s in self.model.stations if s.name == name), self.model.mid())
+            self.sel_elem = min(self.sel_elem, self.model.n_elem() - 1)
+        else:
+            self.model = self.project.part(self.part if self.part in ("front", "rear") else "front")
+            self.cur_station = self.model.mid()
+        if part != self.part:
+            self.set_part(part)
+        elif self.part == "cfd":
+            self.cfd_refresh_fields()
+        else:
+            self.refresh_all()
 
     def undo(self):
         if not self._undo:
             self.set_status("Nothing to undo")
             return
-        self._redo.append(json.dumps(self.model.to_dict()))
+        self._redo.append(self._snapshot())
         self._restore(self._undo.pop())
         self._last_undo_tag = None
         self.set_status("Undo")
@@ -826,7 +1029,7 @@ class App(tk.Tk):
         if not self._redo:
             self.set_status("Nothing to redo")
             return
-        self._undo.append(json.dumps(self.model.to_dict()))
+        self._undo.append(self._snapshot())
         self._restore(self._redo.pop())
         self.set_status("Redo")
 
@@ -841,9 +1044,13 @@ class App(tk.Tk):
             return True
         except Exception as ex:  # noqa
             if self._undo:
-                self.model.from_dict(json.loads(self._undo.pop()))
-                if self.cur_station not in self.model.stations:
-                    self.cur_station = self.model.mid()
+                d = json.loads(self._undo.pop())
+                self.project.from_dict(d["project"])
+                if self.part in ("front", "rear"):
+                    self.model = self.project.part(self.part)
+                    if self.cur_station not in self.model.stations:
+                        self.cur_station = next((s for s in self.model.stations if s.name == self.cur_station.name),
+                                                self.model.mid())
             messagebox.showerror(APP, str(ex))
             traceback.print_exc()
             return False
@@ -851,7 +1058,22 @@ class App(tk.Tk):
     def station_label(self, st):
         return f"{st.name}  (Y={self.model.side_sign() * st.y + 0.0:+.1f})"
 
+
     def refresh_all(self, fit=False):
+        if self.part == "cfd":
+            return
+        if self.part == "nose":
+            self.nose_refresh_fields()
+            self.redraw_side(fit=fit)
+            self._dirty3d = True
+            idx = self.nb_view.index("current")
+            if idx == 1:
+                self.redraw_3d(force=True)
+            elif idx == 2:
+                self.redraw_plan()
+            elif idx == 3:
+                self.redraw_front()
+            return
         if self.cur_station not in self.model.stations:
             self.cur_station = self.model.mid()
         self.sel_elem = max(0, min(self.sel_elem, self.model.n_elem() - 1))
@@ -895,12 +1117,19 @@ class App(tk.Tk):
         if self.v_tc_el.get() not in self.cb_tc_el["values"]:
             self.v_tc_el.set("All elements")
 
+
     def refresh_fields(self):
         m, s = self.model, self.model.settings
+        rear = m.is_rear()
+        self.bt_export.configure(text="EXPORT REAR WING" if rear else "EXPORT FRONT WING")
         self.v_wname.set(s.wing_name)
         self.v_npts.set(str(s.n_pts))
         self.v_side.set(s.side)
         self.v_minclr.set(fmt(s.min_clearance, 1))
+        self.v_maxh.set(fmt(s.max_height, 0))
+        self.v_maxw.set(fmt(s.max_width, 0))
+        self.v_maxo.set(fmt(s.max_overhang, 0))
+        self.v_snap.set(bool(s.snap))
         e = m.elements[self.sel_elem]
         self.v_el_name.set(e.name)
         self.v_el_kind.set(e.kind)
@@ -909,6 +1138,10 @@ class App(tk.Tk):
         self.v_el_cmc.set(fmt(e.cm_camber, 2))
         self.v_el_kte.set(fmt(e.kt_te_angle, 2))
         self.cb_el_code["values"] = COMMON_NACA5 if e.kind == "NACA 5-digit" else COMMON_NACA
+        if e.kind in ("Joukowski", "Karman-Trefftz"):
+            self.fr_el_conf.grid()
+        else:
+            self.fr_el_conf.grid_remove()
         self.v_el_inv.set(e.inverted)
         self.v_el_te.set(fmt(e.te_thickness, 2))
         self.v_el_dat.set(e.dat_name or "(none)")
@@ -923,6 +1156,13 @@ class App(tk.Tk):
         self.v_cam.set(fmt(sec.camber_scale, 3))
         self.v_thk.set(fmt(sec.thickness_scale, 3))
         self.v_curl.set(fmt(getattr(sec, "curl", 0.0), 2))
+        if len(self.slot_vars) != max(0, m.n_elem() - 1) or getattr(self, "_slot_model", None) is not m or \
+                any(lbl != (m.elements[ei - 1].name, m.elements[ei].name)
+                    for (ei, _, _), lbl in zip(self.slot_vars, getattr(self, "_slot_labels", []))):
+            self._build_slot_rows()
+            self._slot_model = m
+            self._slot_labels = [(m.elements[ei - 1].name, m.elements[ei].name) for ei in range(1, m.n_elem())]
+        self._refresh_slot_values()
         ep = m.endplate
         for k, v in self.ep_vars.items():
             val = getattr(ep, k)
@@ -948,14 +1188,43 @@ class App(tk.Tk):
         self.v_cfz.set(fmt(s.car_front_z, 2))
         self.v_cfh.set(fmt(s.car_front_height, 2))
         self.v_cxdir.set(s.car_x_dir)
+        self.v_cxdir2.set(s.car_x_dir)
         self.v_wgap.set(fmt(s.wing_gap_front, 2))
+        self.v_rax.set(fmt(s.rear_axle_x, 2))
+        self.v_ray.set(fmt(s.rear_axle_y, 2))
+        self.v_raz.set(fmt(s.rear_axle_z, 2))
+        self.v_rah.set(fmt(s.rear_axle_height, 2))
+        self.v_rgap.set(fmt(s.wing_gap_rear, 2))
         self._show_place_frames()
         self._place_text()
         self.update_report()
 
+    def _refresh_slot_values(self):
+        m, st = self.model, self.cur_station
+        for ei, vg, vo in self.slot_vars:
+            try:
+                g, o = m.measure_slot(st, ei)
+                vg.set(fmt(g, 2))
+                vo.set(fmt(o, 2))
+            except Exception:  # noqa
+                pass
+        if self.sel_elem >= 1:
+            g, o = m.measure_slot(st, self.sel_elem)
+            self.v_tb_gap.set(fmt(g, 2))
+            self.v_tb_ovl.set(fmt(o, 2))
+            state = "normal"
+        else:
+            self.v_tb_gap.set("")
+            self.v_tb_ovl.set("")
+            state = "disabled"
+        self.e_tb_gap.configure(state=state)
+        self.e_tb_ovl.configure(state=state)
+
     def update_report(self):
         try:
             lines = self.model.report(self.cur_station)
+            if not self.model.is_rear():
+                lines += self.project.package_notes()
         except Exception as ex:
             lines = [f"Error: {ex}"]
         self.txt_report.delete("1.0", "end")
@@ -965,11 +1234,27 @@ class App(tk.Tk):
                 self.txt_report.tag_add("warn", f"{i+1}.0", f"{i+1}.end")
         self.txt_report.tag_configure("warn", foreground="#c00000")
 
-    # ================================================================ drawing: side
+    # ================================================================ drawing dispatch
+    def redraw_side(self, fit=False):
+        if self.part == "nose":
+            self._redraw_side_nose(fit)
+        elif self.part in ("front", "rear"):
+            self._redraw_side_wing(fit)
+
+    def redraw_plan(self):
+        if self.part == "nose":
+            self._redraw_plan_nose()
+        elif self.part in ("front", "rear"):
+            self._redraw_plan_wing()
+
+    def redraw_front(self):
+        if self.part == "nose":
+            self._redraw_front_nose()
+
     def _loops(self, st):
         return [self.model.section_loop(ei, st.sections[ei]) for ei in range(self.model.n_elem())]
 
-    def redraw_side(self, fit=False):
+    def _redraw_side_wing(self, fit=False):
         ax = self.ax_side
         fit = fit or self._fit_side
         xl, yl = ax.get_xlim(), ax.get_ylim()
@@ -1045,18 +1330,17 @@ class App(tk.Tk):
                 pts.append(m.endplate_vertices())
             P = np.vstack(pts)
             x0, x1 = P[:, 0].min(), P[:, 0].max()
-            z1 = P[:, 1].max()
+            z0, z1 = P[:, 1].min(), P[:, 1].max()
             pad = 0.08 * (x1 - x0)
             ax.set_xlim(x0 - pad, x1 + pad)
-            ax.set_ylim(-15, z1 + pad)
+            ax.set_ylim((z0 - pad) if m.is_rear() else -15, z1 + pad)
             self._fit_side = False
         else:
             ax.set_xlim(xl)
             ax.set_ylim(yl)
         self.cv_side.draw_idle()
 
-    # ================================================================ drawing: plan
-    def redraw_plan(self):
+    def _redraw_plan_wing(self):
         ax = self.ax_plan
         ax.clear()
         m = self.model
@@ -1107,7 +1391,10 @@ class App(tk.Tk):
         ax.legend(fontsize=7, loc="best")
         self.cv_plan.draw_idle()
 
+
     def on_plan_press(self, ev):
+        if self.part not in ("front", "rear"):
+            return
         if ev.inaxes is not self.ax_plan or ev.ydata is None or ev.button != 1:
             return
         m = self.model
@@ -1120,7 +1407,6 @@ class App(tk.Tk):
         self.redraw_plan()
 
     # ================================================================ drawing: 3d
-    # ---------------- SolidWorks-style 3D navigation ----------------
     STD_VIEWS = {  # name: (elev, azim) - X rearward, Y lateral, Z up
         "Front": (0, 180), "Back": (0, 0), "Left": (0, -90), "Right": (0, 90),
         "Top": (90, -90), "Bottom": (-90, -90),
@@ -1322,7 +1608,92 @@ class App(tk.Tk):
         except TypeError:
             ax.add_collection3d(col)
 
+
+    def _other_parts_lines(self):
+        """Wireframe lines of the OTHER parts of the car, in the active part's drawing coordinates."""
+        P = self.project
+        target = P.nose if self.part == "nose" else self.model
+        lines = []
+        for key, mdl in P.parts():
+            if mdl is target:
+                continue
+            try:
+                if key == "nose":
+                    if mdl.validity():
+                        continue
+                    G = mdl.grid(n_x=16)
+                    C = mdl.to_car(G.reshape(-1, 3)).reshape(G.shape)
+                    for row in C:
+                        lines.append(row)
+                    for j in range(0, C.shape[1], max(1, C.shape[1] // 8)):
+                        lines.append(C[:, j])
+                else:
+                    yc = mdl.to_car(np.array([[0.0, 0.0, 0.0]]))[0][1]
+                    for st in mdl.stations:
+                        for ei in range(mdl.n_elem()):
+                            C = mdl.to_car(mdl.section_points3d(ei, st.sections[ei], st.y))
+                            lines.append(C)
+                            C2 = C.copy()
+                            C2[:, 1] = 2 * yc - C2[:, 1]
+                            lines.append(C2)
+                    if mdl.endplate.enabled:
+                        ol = mdl.endplate_outline(spacing=10)
+                        yi, yo = mdl.endplate_faces_at(ol[:, 0], ol[:, 1])
+                        C = mdl.to_car(np.column_stack([ol[:, 0], yo, ol[:, 1]]))
+                        lines.append(C)
+                        C2 = C.copy()
+                        C2[:, 1] = 2 * yc - C2[:, 1]
+                        lines.append(C2)
+            except Exception:  # noqa
+                continue
+        return [target.from_car(C) for C in lines]
+
     def redraw_3d(self, force=False):
+        if not force and self.nb_view.index("current") != 1:
+            self._dirty3d = True
+            return
+        if self.part in ("front", "rear"):
+            self._redraw_3d_wing(force=True)
+            return
+        if self.part != "nose":
+            return
+        ax = self.ax_3d
+        ax.clear()
+        ax.computed_zorder = False
+        try:
+            ax.mouse_init(rotate_btn=[], pan_btn=[], zoom_btn=[])
+        except Exception:  # noqa
+            ax.disable_mouse_rotation()
+        allP = self._redraw_3d_nose(ax)
+        if self.v3_other.get():
+            for L in self._other_parts_lines():
+                ax.plot(L[:, 0], L[:, 1], L[:, 2], color="0.55", lw=0.5, zorder=0)
+                allP.append(L)
+        P = np.vstack(allP)
+        lo, hi = P.min(0), P.max(0)
+        lo[2] = 0.0
+        if self.v3_ground.get():
+            gx = [lo[0] - 50, hi[0] + 50, hi[0] + 50, lo[0] - 50]
+            gy = [lo[1] - 20, lo[1] - 20, hi[1] + 20, hi[1] + 20]
+            self._add_poly(ax, [list(zip(gx, gy, [0] * 4))], facecolor="#8fbc8f", edgecolor="none", alpha=0.25,
+                           zorder=0)
+        lo, hi = lo - 20, hi + 20
+        lo[2] = 0.0
+        self._v3_base = ((lo + hi) / 2, hi - lo)
+        try:
+            ax.set_box_aspect(tuple(hi - lo), zoom=1.0)
+        except TypeError:
+            ax.set_box_aspect(tuple(hi - lo))
+        ax.set_xlabel("X [mm]")
+        ax.set_ylabel("Y [mm]")
+        ax.set_zlabel("Z [mm]")
+        if not self.v3_axes.get():
+            ax.set_axis_off()
+        self._apply_v3(draw=False)
+        self.cv_3d.draw_idle()
+        self._dirty3d = False
+
+    def _redraw_3d_wing(self, force=False):
         if not force and self.nb_view.index("current") != 1:
             self._dirty3d = True
             return
@@ -1410,11 +1781,19 @@ class App(tk.Tk):
                     for zz in (zb, zb + ep.fp_thickness):
                         self._add_poly(ax, [[(x, sd * y, zz) for x, y in fo]], facecolor="0.4",
                                        edgecolor="0.2", alpha=0.5, zorder=2)
+        other = self._other_parts_lines() if self.v3_other.get() else []
+        for L in other:
+            ax.plot(L[:, 0], L[:, 1], L[:, 2], color="0.55", lw=0.5, zorder=0)
         P = np.vstack(allP) if allP else np.zeros((1, 3))
         x0, x1 = P[:, 0].min(), P[:, 0].max()
         ymax = P[:, 1].max()
         y0, y1 = (min(sides) * ymax, max(sides) * ymax) if len(sides) > 1 else sorted([0, sg * ymax])
         z1 = P[:, 2].max()
+        if other:
+            O = np.vstack(other)
+            x0, x1 = min(x0, O[:, 0].min()), max(x1, O[:, 0].max())
+            y0, y1 = min(y0, O[:, 1].min()), max(y1, O[:, 1].max())
+            z1 = max(z1, O[:, 2].max())
         if self.v3_ground.get():
             gx = [x0 - 50, x1 + 50, x1 + 50, x0 - 50]
             gy = [y0 - 20, y0 - 20, y1 + 20, y1 + 20]
@@ -1436,14 +1815,19 @@ class App(tk.Tk):
         self.cv_3d.draw_idle()
         self._dirty3d = False
 
+
     # ================================================================ mouse: side view
     def _px(self, pts):
         return self.ax_side.transData.transform(np.asarray(pts, float))
+
 
     def on_side_press(self, ev):
         if ev.inaxes is not self.ax_side or self._tb_active(self.tb_side) or ev.xdata is None:
             return
         self.cv_side.get_tk_widget().focus_set()
+        if self.part == "nose":
+            self._nose_press(ev)
+            return
         m = self.model
         ep = m.endplate
         if self.v_ep_edit.get() and ep.enabled and self.v_show_ep.get():
@@ -1463,7 +1847,6 @@ class App(tk.Tk):
                 self.refresh_after_edit()
                 return
             if ev.button == 1 and ev.dblclick:
-                # insert a point on the nearest edge
                 best, bi = 1e18, 0
                 p = np.array([ev.xdata, ev.ydata])
                 for k in range(len(v)):
@@ -1503,10 +1886,14 @@ class App(tk.Tk):
         self.push_undo()
         targets = m.stations if self.v_allst.get() else [st]
         self._drag = {"type": "el", "ei": hit, "x0": ev.xdata, "z0": ev.ydata,
-                      "start": [(s, s.sections[hit].x_le, s.sections[hit].z_le) for s in targets]}
+                      "start": [(s, s.sections[hit].x_le, s.sections[hit].z_le) for s in targets],
+                      "slots": {id(s): m.measure_slots(s) for s in targets}}
         self.refresh_lists()
         self.refresh_fields()
         self.redraw_side()
+
+    def _snap_on(self, ev=None):
+        return bool(self.v_snap.get()) and not (ev is not None and "ctrl" in self._mods(ev))
 
     def on_side_motion(self, ev):
         if ev.inaxes is self.ax_side and ev.xdata is not None:
@@ -1514,6 +1901,10 @@ class App(tk.Tk):
         d = self._drag
         if not d or ev.xdata is None or ev.inaxes is not self.ax_side:
             return
+        if self.part == "nose":
+            self._nose_motion(ev)
+            return
+        m = self.model
         if d["type"] == "el":
             dx, dz = ev.xdata - d["x0"], ev.ydata - d["z0"]
             mods = self._mods(ev)
@@ -1522,16 +1913,64 @@ class App(tk.Tk):
                     dz = 0
                 else:
                     dx = 0
+            ei = d["ei"]
+            snap = self._snap_on(ev)
+            msg = ""
             for s, x, z in d["start"]:
-                s.sections[d["ei"]].x_le = round(x + dx, 3)
-                s.sections[d["ei"]].z_le = round(z + dz, 3)
+                slots = dict(d["slots"][id(s)])
+                if snap and ei >= 1:
+                    # flap: slide along the slot - vertical = gap, horizontal = overlap (0.5 mm steps)
+                    g0, o0 = slots[ei]
+                    g = max(0.5, round((g0 + dz) * 2) / 2)
+                    o = round((o0 - dx) * 2) / 2
+                    slots[ei] = (g, o)
+                    m.resnap(s, slots, from_ei=ei)
+                    if s is self.cur_station:
+                        msg = f"{m.elements[ei].name}: gap {g:.1f} mm, overlap {o:.1f} mm"
+                        self.v_tb_gap.set(fmt(g, 2))
+                        self.v_tb_ovl.set(fmt(o, 2))
+                else:
+                    nx, nz = x + dx, z + dz
+                    if snap:
+                        nx, nz = round(nx * 2) / 2, round(nz * 2) / 2
+                    sec = s.sections[ei]
+                    sec.x_le, sec.z_le = round(nx, 3), round(nz, 3)
+                    if snap:
+                        lo = m.lowest_z_on(s, ei)                 # catch the min-clearance line
+                        mc = m.settings.min_clearance
+                        if abs(lo - mc) < 2.0:
+                            sec.z_le += mc - lo
+                            if s is self.cur_station:
+                                msg = f"{m.elements[ei].name} sits on the {mc:.0f} mm clearance line"
+                        m.resnap(s, slots, from_ei=ei + 1)
+            if msg:
+                self.set_status(msg + "   (Ctrl = free move)")
         elif d["type"] == "ep":
-            self.model.endplate.custom_pts[d["i"]] = [round(float(ev.xdata), 3), round(float(ev.ydata), 3)]
-        self.redraw_side()
+            x, z = float(ev.xdata), float(ev.ydata)
+            if self._snap_on(ev):
+                x, z = round(x), round(z)
+                pts = m.endplate.custom_pts
+                i = d["i"]
+                tol = abs(self._data_per_px()) * 6
+                for j in ((i - 1) % len(pts), (i + 1) % len(pts)):
+                    if abs(pts[j][0] - x) < tol:
+                        x = pts[j][0]
+                    if abs(pts[j][1] - z) < tol:
+                        z = pts[j][1]
+            m.endplate.custom_pts[d["i"]] = [round(x, 3), round(z, 3)]
+        self._redraw_side_wing()
+
+    def _data_per_px(self):
+        a = self.ax_side.transData.inverted().transform([[0, 0], [1, 0]])
+        return float(a[1][0] - a[0][0])
 
     def on_side_release(self, ev):
         if self._drag:
             self._drag = None
+            if self.part == "nose":
+                self.project.nose._cache.clear()
+                self.nose_after_edit()
+                return
             self.refresh_after_edit()
 
     @staticmethod
@@ -1549,31 +1988,46 @@ class App(tk.Tk):
             mods.add("alt")
         return mods
 
+
     def on_side_scroll(self, ev):
-        if ev.inaxes is not self.ax_side:
+        if self.part not in ("front", "rear") or ev.inaxes is not self.ax_side:
             return
         m = self.model
         mods = self._mods(ev)
         sgn = 1 if ev.button == "up" else -1
         pf = PIVOT_FRAC[self.v_pivot.get()]
         targets = m.stations if self.v_allst.get() else [self.cur_station]
+        snap = bool(self.v_snap.get())
+        ei = self.sel_elem
+        slots = {id(s): m.measure_slots(s) for s in targets}
         if "ctrl" in mods:
             self.push_undo("chord")
-            step = (1.0 if "shift" in mods else 5.0) * sgn
+            step = (1.0 if "shift" in mods else 5.0)
             for s in targets:
-                sec = s.sections[self.sel_elem]
-                m.set_chord_angle(sec, sec.chord + step, sec.angle, pf)
-            self.set_status(f"Chord {'+' if sgn > 0 else '-'}{abs(step):g} mm")
+                sec = s.sections[ei]
+                c = sec.chord + sgn * step
+                if snap:
+                    c = round(c / step) * step
+                m.set_chord_angle(sec, max(step, c), sec.angle, pf)
+            self.set_status(f"Chord {s.sections[ei].chord:.0f} mm")
         else:
             self.push_undo("angle")
-            step = (0.1 if "shift" in mods else 0.5) * sgn
+            step = (0.1 if "shift" in mods else 0.5)
             for s in targets:
-                sec = s.sections[self.sel_elem]
-                m.set_chord_angle(sec, sec.chord, round(sec.angle + step, 4), pf)
-            self.set_status(f"Angle {'+' if sgn > 0 else '-'}{abs(step):g} deg about {self.v_pivot.get()}")
+                sec = s.sections[ei]
+                a = sec.angle + sgn * step
+                if snap:
+                    a = round(a / step) * step
+                m.set_chord_angle(sec, sec.chord, round(a, 4), pf)
+            self.set_status(f"Angle {self.cur_station.sections[ei].angle:.2f} deg about {self.v_pivot.get()}")
+        if snap:
+            for s in targets:
+                m.resnap(s, slots[id(s)], from_ei=max(1, ei))
         self.refresh_after_edit()
 
     def on_side_key(self, ev):
+        if self.part not in ("front", "rear"):
+            return
         k = ev.key or ""
         base = k.split("+")[-1]
         if base not in ("left", "right", "up", "down"):
@@ -1582,18 +2036,86 @@ class App(tk.Tk):
         dx = {"left": -step, "right": step}.get(base, 0.0)
         dz = {"down": -step, "up": step}.get(base, 0.0)
         self.push_undo("nudge")
-        targets = self.model.stations if self.v_allst.get() else [self.cur_station]
+        m = self.model
+        ei = self.sel_elem
+        targets = m.stations if self.v_allst.get() else [self.cur_station]
         for s in targets:
-            s.sections[self.sel_elem].x_le += dx
-            s.sections[self.sel_elem].z_le += dz
+            slots = m.measure_slots(s)
+            if self.v_snap.get() and ei >= 1:
+                g, o = slots[ei]
+                slots[ei] = (max(0.1, g + dz), o - dx)
+                m.resnap(s, slots, from_ei=ei)
+            else:
+                s.sections[ei].x_le += dx
+                s.sections[ei].z_le += dz
+                if self.v_snap.get():
+                    m.resnap(s, slots, from_ei=ei + 1)
         self.refresh_after_edit()
 
     def refresh_after_edit(self):
+        m = self.model
+        if self.part in ("front", "rear") and m.endplate.auto_fit and m.endplate.shape != "Custom":
+            try:
+                m.autofit_endplate()
+            except Exception:  # noqa
+                pass
         self.refresh_fields()
         self.redraw_side()
         self._dirty3d = True
         if self.nb_view.index("current") == 2:
             self.redraw_plan()
+
+    # ================================================================ snapping
+    def _on_snap_toggle(self):
+        self.model.settings.snap = bool(self.v_snap.get())
+        self.set_status("Snap on: flaps keep their slot gap / overlap" if self.v_snap.get() else
+                        "Snap off: everything moves freely")
+
+    def set_slot(self, ei, from_toolbar=False):
+        """Type a gap / overlap: the flap snaps there (and everything behind it follows)."""
+        if ei < 1:
+            return
+        m = self.model
+
+        def f():
+            if from_toolbar:
+                g, o = fnum(self.v_tb_gap, "gap"), fnum(self.v_tb_ovl, "overlap")
+            else:
+                _, vg, vo = next(t for t in self.slot_vars if t[0] == ei)
+                g, o = fnum(vg, "gap"), fnum(vo, "overlap")
+            if g <= 0:
+                raise ValueError("The gap must be > 0 mm")
+            targets = m.stations if self.v_allst.get() else [self.cur_station]
+            for s in targets:
+                slots = m.measure_slots(s)
+                slots[ei] = (g, o)
+                m.resnap(s, slots, from_ei=ei)
+            self.set_status(f"{m.elements[ei].name}: gap {g:g} mm, overlap {o:g} mm on "
+                            + ("all planes" if self.v_allst.get() else f"plane {self.cur_station.name}"))
+        self.push_undo()
+        if self.guard(f):
+            self.refresh_after_edit()
+
+    def snap_all_planes(self):
+        if self.part not in ("front", "rear") or self.model.n_elem() < 2:
+            self.set_status("Nothing to snap (single element or not a wing)")
+            return
+        m = self.model
+        ref = m.measure_slots(self.cur_station)
+        if self.slot_vars:
+            try:
+                ref = {ei: (fnum(vg, "gap"), fnum(vo, "overlap")) for ei, vg, vo in self.slot_vars}
+            except ValueError:
+                pass
+        self.push_undo()
+
+        def f():
+            for s in m.stations:
+                m.resnap(s, ref, from_ei=1)
+        if self.guard(f):
+            self.refresh_after_edit()
+            self.set_status("Every flap on every plane snapped to: " +
+                            ", ".join(f"{m.elements[k].name} {g:g}/{o:g} mm" for k, (g, o) in ref.items()))
 
     # ================================================================ selection
     def _select_station_name(self, label):
@@ -1643,33 +2165,47 @@ class App(tk.Tk):
         self.refresh_fields()
         self.redraw_side()
 
+
     # ================================================================ actions: wing
     def apply_preset(self):
-        if not messagebox.askyesno(APP, f"Replace the current wing with the preset\n'{self.v_preset.get()}'?"):
+        name = self.v_preset.get()
+        if not messagebox.askyesno(APP, f"Replace the current {'rear' if self.model.is_rear() else 'front'} wing "
+                                        f"with the preset\n'{name}'?"):
             return
         self.push_undo()
         keep = self.model.settings
-        self.model.load_preset(self.v_preset.get())
+        self.model.load_preset(name)
         self.model.settings = keep
         self.cur_station = self.model.mid()
         self.sel_elem = 0
         self.refresh_all(fit=True)
-        self.set_status(f"Loaded preset: {self.v_preset.get()}")
+        self.set_status(f"Loaded preset: {name}")
 
-    def new_from_preset(self):
-        self.nb_left.select(0)
-        self.apply_preset()
+    def new_project(self):
+        if not messagebox.askyesno(APP, "Start a new project (front wing, rear wing and nose cone back to the "
+                                        "defaults)?\nUnsaved changes will be lost (Ctrl+Z undoes it)."):
+            return
+        self.push_undo()
+        self.project = AeroProject()
+        self._project_path = None
+        self.v_proj_label.set("Untitled project")
+        self.title(f"{APP} v{VERSION}")
+        self._part_state = {}
+        self.set_part("front")
 
     def apply_general(self):
         def f():
             s = self.model.settings
-            s.wing_name = self.v_wname.get().strip() or "FrontWing"
+            s.wing_name = self.v_wname.get().strip() or ("RearWing" if self.model.is_rear() else "FrontWing")
             n = int(fnum(self.v_npts, "Points per surface"))
             if not 20 <= n <= 1000:
                 raise ValueError("Points per surface must be between 20 and 1000")
             s.n_pts = n
             s.side = self.v_side.get()
             s.min_clearance = fnum(self.v_minclr, "Min ground clearance")
+            s.max_height = max(0.0, fnum(self.v_maxh, "Max height"))
+            s.max_width = max(0.0, fnum(self.v_maxw, "Max width"))
+            s.max_overhang = max(0.0, fnum(self.v_maxo, "Max overhang"))
             self.model._cache.clear()
         self.push_undo()
         if self.guard(f):
@@ -1743,6 +2279,7 @@ class App(tk.Tk):
         if self.guard(lambda: self.model.remove_element(self.sel_elem)):
             self.sel_elem = max(0, self.sel_elem - 1)
             self.refresh_all()
+
 
     # ================================================================ actions: planes
     def apply_station(self):
@@ -1837,6 +2374,7 @@ class App(tk.Tk):
             self.refresh_all()
             self._dirty3d = True
 
+
     # ================================================================ actions: section
     def apply_section(self):
         def f():
@@ -1854,8 +2392,11 @@ class App(tk.Tk):
             old = dict(chord=sec.chord, angle=sec.angle, x_le=sec.x_le, z_le=sec.z_le,
                        camber_scale=sec.camber_scale, thickness_scale=sec.thickness_scale, curl=sec.curl)
             delta = {k: new[k] - old[k] for k in new}
+            moved = abs(delta["x_le"]) > 1e-9 or abs(delta["z_le"]) > 1e-9
             targets = m.stations if self.v_allst.get() else [self.cur_station]
+            snap = bool(self.v_snap.get())
             for s in targets:
+                slots = m.measure_slots(s)
                 t = s.sections[ei]
                 t.x_le += delta["x_le"]
                 t.z_le += delta["z_le"]
@@ -1864,9 +2405,13 @@ class App(tk.Tk):
                 t.curl = float(np.clip(t.curl + delta["curl"], -90.0, 90.0))
                 if abs(delta["chord"]) > 1e-9 or abs(delta["angle"]) > 1e-9:
                     m.set_chord_angle(t, t.chord + delta["chord"], t.angle + delta["angle"], pf)
+                if snap:
+                    # typed positions are kept; a changed angle / chord keeps the flap in its slot,
+                    # and everything behind follows
+                    m.resnap(s, slots, from_ei=(ei + 1) if (moved or ei == 0) else ei)
         self.push_undo()
         if self.guard(f):
-            self.refresh_all()
+            self.refresh_after_edit()
             self.set_status("Section applied")
 
     def copy_section_all(self):
@@ -1880,14 +2425,6 @@ class App(tk.Tk):
                 s.sections = _c.deepcopy(self.cur_station.sections)
         self.refresh_all()
 
-    def place_elem(self):
-        def f():
-            targets = self.model.stations if self.v_allst.get() else [self.cur_station]
-            for s in targets:
-                self.model.place_element(self.sel_elem, s, fnum(self.v_gap, "gap"), fnum(self.v_ovl, "overlap"))
-        self.push_undo()
-        if self.guard(f):
-            self.refresh_all()
 
     # ================================================================ actions: endplate
     def apply_endplate(self):
@@ -1953,6 +2490,7 @@ class App(tk.Tk):
         if self.guard(f):
             self.refresh_all(fit=True)
 
+
     # ================================================================ actions: path / export
     def apply_path(self):
         def f():
@@ -1965,6 +2503,7 @@ class App(tk.Tk):
         self.push_undo()
         if self.guard(f):
             self.refresh_all()
+
 
     def browse_dir(self):
         d = filedialog.askdirectory(title="Export folder")
@@ -1987,21 +2526,44 @@ class App(tk.Tk):
         s.car_front_y = fnum(self.v_cfy, "Car front Y")
         s.car_front_z = fnum(self.v_cfz, "Car front Z")
         s.car_front_height = fnum(self.v_cfh, "Front point height above ground")
-        s.car_x_dir = self.v_cxdir.get() or s.car_x_dir
+        xdir = self.v_cxdir2.get() if self.model.relative_to_rear() else self.v_cxdir.get()
+        s.car_x_dir = xdir or s.car_x_dir
         s.wing_gap_front = fnum(self.v_wgap, "Wing front behind car front")
+        s.rear_axle_x = fnum(self.v_rax, "Rear axle X")
+        s.rear_axle_y = fnum(self.v_ray, "Rear axle Y")
+        s.rear_axle_z = fnum(self.v_raz, "Rear axle Z")
+        s.rear_axle_height = fnum(self.v_rah, "Axle height above ground")
+        s.wing_gap_rear = fnum(self.v_rgap, "Wing rear behind rear axle")
+        self.project.sync_car_reference(self.model)
 
     def _show_place_frames(self):
-        rel = str(self.v_place.get()).startswith("Relative")
-        if rel:
-            self.fr_off.grid_remove()
+        mode = str(self.v_place.get())
+        self.fr_off.grid_remove()
+        self.fr_car.grid_remove()
+        self.fr_axle.grid_remove()
+        if mode.startswith("Relative to car front"):
             self.fr_car.grid()
+        elif mode.startswith("Relative to rear"):
+            self.fr_axle.grid()
         else:
-            self.fr_car.grid_remove()
             self.fr_off.grid()
 
     def _on_place_mode(self):
         self._show_place_frames()
         self.update_placement()
+
+
+    def axle_from_front(self):
+        try:
+            cy, cz, ch = fnum(self.v_cfy, "Car front Y"), fnum(self.v_cfz, "Car front Z"), fnum(self.v_cfh, "height")
+            h = fnum(self.v_rah, "Axle height")
+        except ValueError as ex:
+            messagebox.showerror(APP, str(ex))
+            return
+        self.v_ray.set(fmt(cy, 2))
+        self.v_raz.set(fmt(cz - ch + h, 2))
+        self.update_placement()
+        self.set_status("Rear axle Y / Z set from the car front point's centreline and ground")
 
     def _place_text(self):
         try:
@@ -2009,13 +2571,20 @@ class App(tk.Tk):
             lo, hi = p["lo"], p["hi"]
             u = self.model.settings.units
             k = 0.001 if u == "m" else 1.0
+            ref = (f"wing rear at X = {p['rear_x']*k:.4g}" if self.model.relative_to_rear()
+                   else f"wing front at X = {p['front_x']*k:.4g}")
+            extra = ""
+            if self.model.relative_to_rear():
+                dist = axle_behind_front(self.model.settings)
+                extra = f"\n  rear axle {dist:.0f} mm behind the car front point"
+                if dist < 1500:
+                    extra += "  ** check Rear axle X **"
             self.v_place_info.set(
                 f"Exported wing in car coordinates [{u}]:\n"
                 f"  X {lo[0]*k:10.4g} .. {hi[0]*k:10.4g}\n"
                 f"  Y {lo[1]*k:10.4g} .. {hi[1]*k:10.4g}\n"
                 f"  Z {lo[2]*k:10.4g} .. {hi[2]*k:10.4g}\n"
-                f"  wing front at X = {p['front_x']*k:.4g}, ground Z = {p['ground_z']*k:.4g}, "
-                f"centreline Y = {p['centre_y']*k:.4g}")
+                f"  {ref}, ground Z = {p['ground_z']*k:.4g}, centreline Y = {p['centre_y']*k:.4g}" + extra)
         except Exception as ex:  # noqa
             self.v_place_info.set(f"(placement error: {ex})")
 
@@ -2028,74 +2597,124 @@ class App(tk.Tk):
         self._place_text()
         self.set_status("Placement updated")
 
+
+    def _export_part(self, key, folder, ask_open=True):
+        """Export one part into folder -> (root, files, notes)."""
+        mdl = self.project.part(key)
+        if key == "nose":
+            opts = {k: v.get() for k, v in self.n_ex_vars.items()}
+        else:
+            opts = {k: v.get() for k, v in self.ex_vars.items()}
+        root, files = mdl.export(folder, opts, project=self.project)
+        return root, files, getattr(mdl, "last_notes", [])
+
     def do_export(self):
+        if self.part == "cfd":
+            self.cfd_write_only()
+            return
         try:
-            self._read_export_settings()
-            d = self.model.settings.export_dir
+            if self.part == "nose":
+                self.nose_read_placement()
+                s = self.project.nose.settings
+                var, txt = self.v_n_dir, self.txt_n_export
+            else:
+                self._read_export_settings()
+                s = self.model.settings
+                var, txt = self.v_dir, self.txt_export
+            d = s.export_dir
             if not d:
                 d = filedialog.askdirectory(title="Choose export folder")
                 if not d:
                     return
-                self.model.settings.export_dir = d
-                self.v_dir.set(d)
-            root, files = self.model.export(d, {k: v.get() for k, v in self.ex_vars.items()})
+                s.export_dir = d
+                var.set(d)
+            root, files, notes = self._export_part(self.part, d)
         except Exception as ex:
             messagebox.showerror(APP, f"Export failed:\n{ex}")
             traceback.print_exc()
             return
         rel = [os.path.relpath(f, root) for f in files]
-        self.txt_export.delete("1.0", "end")
-        notes = getattr(self.model, "last_notes", [])
-        self.txt_export.insert("1.0", f"{len(files)} files written to\n{root}\n\n" +
-                               ("\n".join(notes) + "\n\n" if notes else "") + "\n".join(rel))
+        txt.delete("1.0", "end")
+        txt.insert("1.0", f"{len(files)} files written to\n{root}\n\n" +
+                   ("\n".join(notes) + "\n\n" if notes else "") + "\n".join(rel))
         if any("failed" in n for n in notes):
             messagebox.showwarning(APP, "\n".join(notes))
         self.set_status(f"Exported {len(files)} files to {root}")
         if messagebox.askyesno(APP, f"Exported {len(files)} files to:\n{root}\n\nOpen the folder?"):
+            self._open_path(root)
+
+    def export_all(self):
+        try:
+            if self.part in ("front", "rear"):
+                self._read_export_settings()
+            elif self.part == "nose":
+                self.nose_read_placement()
+        except Exception as ex:  # noqa
+            messagebox.showerror(APP, str(ex))
+            return
+        d = filedialog.askdirectory(title="Export ALL parts into this folder",
+                                    initialdir=self.project.front.settings.export_dir or None)
+        if not d:
+            return
+        out, warn = [], []
+        for key, lab in (("front", "Front wing"), ("rear", "Rear wing"), ("nose", "Nose cone")):
             try:
-                if sys.platform.startswith("win"):
-                    os.startfile(root)  # noqa
-                elif sys.platform == "darwin":
-                    os.system(f'open "{root}"')
-                else:
-                    os.system(f'xdg-open "{root}" &')
-            except Exception:
-                pass
+                root, files, notes = self._export_part(key, d)
+                out.append(f"{lab}: {len(files)} files -> {os.path.basename(root)}")
+                warn += [f"{lab}: {n}" for n in notes if "failed" in n]
+            except Exception as ex:  # noqa
+                warn.append(f"{lab}: {ex}")
+        msg = "\n".join(out) + ("\n\nProblems:\n" + "\n".join(warn) if warn else "")
+        self.set_status(f"Exported all parts to {d}")
+        if messagebox.askyesno(APP, msg + f"\n\nOpen {d}?"):
+            self._open_path(d)
 
     # ================================================================ project files
+    def _set_title(self, path):
+        self.title(f"{APP} v{VERSION} - {os.path.basename(path)}")
+        self.v_proj_label.set(os.path.basename(path))
+
     def save_project(self, as_new=False):
         try:
-            self._read_export_settings()
-        except Exception:
+            if self.part in ("front", "rear"):
+                self._read_export_settings()
+            elif self.part == "nose":
+                self.nose_read_placement()
+            elif self.part == "cfd":
+                self.cfd_read_ui()
+        except Exception:  # noqa
             pass
         path = self._project_path
         if as_new or not path:
             path = filedialog.asksaveasfilename(title="Save project", defaultextension=".fwd.json",
-                                                initialfile=f"{self.model.settings.wing_name}.fwd.json",
-                                                filetypes=[("Front wing project", "*.fwd.json *.json")])
+                                                initialfile=f"{self.project.front.settings.wing_name}.fwd.json",
+                                                filetypes=[("Front Wing Designer project", "*.fwd.json *.json")])
             if not path:
                 return
         try:
-            self.model.save(path)
+            self.project.save(path)
             self._project_path = path
-            self.set_status(f"Saved {path}")
-            self.title(f"{APP} v{VERSION} - {os.path.basename(path)}")
+            self.set_status(f"Saved {path} (front wing, rear wing, nose cone and CFD settings)")
+            self._set_title(path)
         except Exception as ex:
             messagebox.showerror(APP, f"Save failed:\n{ex}")
 
     def open_project(self, path=None):
         if not path:
             path = filedialog.askopenfilename(title="Open project",
-                                              filetypes=[("Front wing project", "*.fwd.json *.json"), ("All", "*.*")])
+                                              filetypes=[("Front Wing Designer project", "*.fwd.json *.json"),
+                                                         ("All", "*.*")])
         if not path:
             return
         self.push_undo()
-        if self.guard(lambda: self.model.load(path)):
+        if self.guard(lambda: self.project.load(path)):
             self._project_path = path
-            self.cur_station = self.model.mid()
+            self._part_state = {}
             self.sel_elem = 0
-            self.refresh_all(fit=True)
-            self.title(f"{APP} v{VERSION} - {os.path.basename(path)}")
+            self.model = self.project.front
+            self.cur_station = self.model.mid()
+            self.set_part(self.project.active if self.project.active in PARTS else "front")
+            self._set_title(path)
             self.set_status(f"Opened {path}")
 
     # ================================================================ drag & drop
@@ -2137,21 +2756,34 @@ class App(tk.Tk):
         self.after(20, lambda: self.open_dropped(paths))
         return event.action
 
+
     def open_dropped(self, paths):
         """Open files dropped on the window (or passed on the command line)."""
         files = [p for p in paths if os.path.isfile(p)]
         if not files:
             self.set_status("Nothing to open (drop files, not folders)")
             return
+        ext = lambda p: os.path.splitext(p)[1].lower()  # noqa: E731
         projects = [p for p in files if p.lower().endswith(".json")]
-        foils = [p for p in files if os.path.splitext(p)[1].lower() in (".dat", ".txt", ".csv")]
-        other = [p for p in files if p not in projects and p not in foils]
+        foils = [p for p in files if ext(p) in (".dat", ".txt", ".csv")]
+        profiles = [p for p in files if ext(p) in (".dxf", ".svg")]
+        meshes = [p for p in files if ext(p) in MESH_EXTS]
+        other = [p for p in files if p not in projects + foils + profiles + meshes]
         if projects:
             self.open_project(projects[0])
             if len(projects) > 1:
                 messagebox.showinfo(APP, f"Opened {os.path.basename(projects[0])}.\n"
                                          f"Only one project can be open at a time.")
+        elif profiles:
+            self.set_part("nose")
+            self.nose_import(profiles[0])
+        elif meshes:
+            if messagebox.askyesno(APP, f"Use '{os.path.basename(meshes[0])}' as the car body for CFD?"):
+                self.project.cfd.car_file = meshes[0]
+                self.set_part("cfd")
         elif foils:
+            if self.part not in ("front", "rear"):
+                self.set_part("front")
             name = self.model.elements[self.sel_elem].name
             if len(foils) > 1:
                 messagebox.showinfo(APP, "Drop one aerofoil file at a time - it is applied to the selected "
@@ -2162,7 +2794,8 @@ class App(tk.Tk):
         if other:
             messagebox.showwarning(APP, "Not opened (unsupported type):\n" +
                                    "\n".join(os.path.basename(p) for p in other) +
-                                   "\n\nDrop a project (.fwd.json) or an aerofoil (.dat / .txt).")
+                                   "\n\nDrop a project (.fwd.json), an aerofoil (.dat / .txt), a chassis profile "
+                                   "(.dxf / .svg) or a car body (.stl / .obj / .ply / .step / .iges).")
 
     # ================================================================ help
     def _text_window(self, title, text):
@@ -2174,44 +2807,66 @@ class App(tk.Tk):
         t.insert("1.0", text)
         t.configure(state="disabled")
 
+
     def show_sw_help(self):
-        self._text_window("SolidWorks import steps", solidworks_guide(self.model))
+        if self.part == "nose":
+            self._text_window("SolidWorks import steps - nose cone", nose_guide(self.project.nose))
+        else:
+            self._text_window("SolidWorks import steps", solidworks_guide(self.model))
 
     def show_controls(self):
-        self._text_window("Controls", """SIDE PROFILE VIEW (X-Z)
-  Plane drop-down / < > buttons ... choose which profile plane you are editing
-  Left click on an element ......... select it
-  Left drag ........................ move the element (Shift = lock to one axis)
-  Mouse wheel ...................... change angle 0.5 deg (Shift: 0.1 deg)
-  Ctrl + wheel ..................... change chord 5 mm (Ctrl+Shift: 1 mm)
-  Arrow keys ....................... nudge 1 mm (Shift: 0.1 mm) - click the plot first
-  Pivot for angle/chord ............ Section tab > 'Rotate / scale about'
-  'Apply changes to ALL planes' .... drags, wheel and edits hit every plane at once
-  Toolbar magnifier / pan .......... zoom & pan (switch them off again to edit)
-  Fit view ......................... reset zoom
+        self._text_window("Controls", """PARTS
+  Front wing / Rear wing / Nose cone / CFD buttons at the top (or Alt+1 ... Alt+4).
+  One project file holds all of them (File > Save project).
 
-ENDPLATE (Endplate tab > tick 'Drag corner points in Side view')
-  Drag orange squares .............. move corners
+SIDE VIEW - WINGS (X-Z)
+  Plane drop-down / < > ............ choose the profile plane you are editing
+  Left click on an element ......... select it
+  Left drag ........................ move it. With SNAP on, a flap slides along its slot:
+                                     up/down = gap, left/right = overlap (0.5 mm steps) and
+                                     every element behind it follows
+  Ctrl + drag ...................... free move (no snapping)
+  gap / overlap boxes (toolbar) .... type the selected flap's slot + Enter -> it snaps there
+  Mouse wheel ...................... angle 0.5 deg (Shift: 0.1); flaps behind keep their slot
+  Ctrl + wheel ..................... chord 5 mm (Ctrl+Shift: 1 mm)
+  Arrow keys ....................... nudge 1 mm (Shift: 0.1 mm); with Snap a flap's arrows change
+                                     its gap (up/down) and overlap (left/right)
+  Main element + Snap .............. 0.5 mm grid, catches the minimum-clearance line
+  Section tab > Slot gaps .......... every slot's gap / overlap; 'Snap all planes' copies them
+  'Apply to ALL planes' ............ drags, wheel and edits hit every plane at once
+
+ENDPLATE (Endplate tab > Freeform > 'Drag corner points in Side view')
+  Drag orange squares .............. move corners (Snap: 1 mm grid + lines up with neighbours)
   Double click near an edge ........ add a corner point
   Right click a corner ............. delete it
+  Fit > 'Keep fitted while editing' re-fits the endplate after every change
+
+NOSE CONE
+  Side view: drag the orange circle (tip: length + height) or square (chassis profile height).
+  Snap rounds to whole mm and catches the car front point.
+  Drop a .dxf / .svg on the window to use it as the chassis front profile.
 
 PLAN VIEW
-  Click near a plane line .......... make it the active plane
+  Click near a plane line .......... make it the active plane (wings)
 
 3D VIEW (SolidWorks style)
   Middle drag or left drag ......... rotate
   Ctrl+middle drag / right drag .... pan
   Shift+drag or mouse wheel ........ zoom (wheel zooms towards the cursor)
-  Alt+drag, Q / E, Tilt buttons .... tilt (roll) the view
+  Alt+drag, Q / E .................. tilt (roll) the view
   Space ............................ view selector (standard views, saved views)
   F or double middle-click ......... zoom to fit
   Arrow keys ....................... rotate 15 deg (Shift: 90 deg)
-  + / - ............................ zoom in / out
+  Show > Other parts ............... the rest of the car in grey (same car coordinates)
+
+CFD
+  Tick the parts, (optionally) a car body file, then Run CFD. Needs WSL Ubuntu with
+  OpenFOAM (the CFD tab installs it). Results: downforce, drag, SCz / SCx, L/D, balance.
 
 GENERAL
-  Ctrl+Z / Ctrl+Y undo / redo, Ctrl+S save project, Ctrl+O open, Ctrl+E export
-  Drag a project (.fwd.json) onto the window to open it, or an aerofoil (.dat) to
-  use it on the selected element. Dragging a project onto the EXE icon works too.
+  Ctrl+Z / Ctrl+Y undo / redo, Ctrl+S save project, Ctrl+O open, Ctrl+E export this part
+  Drop a project (.fwd.json), an aerofoil (.dat), a chassis profile (.dxf / .svg) or a
+  car body (.stl / .obj / .ply / .step / .iges) onto the window.
 """)
 
     # ================================================================ updates
@@ -2379,7 +3034,12 @@ GENERAL
         tick()
         self._run_bg(work, done)
 
+
     def _on_close(self):
+        if self.cfd_runner and self.cfd_runner.running():
+            if not messagebox.askyesno(APP, "A CFD run is still going. Close anyway? (It keeps running in WSL "
+                                            "until it finishes; use Stop first to end it.)"):
+                return
         if messagebox.askyesno(APP, "Exit Front Wing Designer?\n(Unsaved changes will be lost)"):
             self.destroy()
 
@@ -2405,3 +3065,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

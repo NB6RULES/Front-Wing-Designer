@@ -3,6 +3,8 @@ import os
 import sys
 import tempfile
 
+import numpy as np
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import wing_core as w  # noqa: E402
 
@@ -59,3 +61,90 @@ with tempfile.TemporaryDirectory() as d:
     assert any("TipExtension" in f for f in files)
     assert any("EP_midsurface" in f for f in files) and any("EP_section" in f for f in files)
     print(len(files), "files exported OK (curved endplate)")
+
+# ------------------------------------------------------------------ rear wing
+r = w.WingModel.new_rear()
+assert r.is_rear() and r.relative_to_rear() and r.presets() == w.REAR_PRESETS
+for pname in w.REAR_PRESETS:
+    r.load_preset(pname)
+    rep = r.report(r.mid())
+    assert any("Highest point" in ln for ln in rep) and any("Rear overhang" in ln for ln in rep), rep
+r.settings.rear_axle_x, r.settings.wing_gap_rear = 1000.0, 600.0
+pl = r.placement_summary()
+assert abs(pl["rear_x"] - 1600.0) < 1e-6, pl["rear_x"]          # rear-most point 600 behind the axle
+C = r.to_car([[10.0, 100.0, 700.0]])
+assert np.allclose(r.from_car(C), [[10.0, r.side_sign() * 100.0, 700.0]])
+with tempfile.TemporaryDirectory() as d:
+    root, files = r.export(d)
+    assert any(f.endswith(".step") for f in files)
+    print(len(files), "files exported OK (rear wing)")
+
+# ------------------------------------------------------------------ slot snapping
+m = w.WingModel()
+m.load_preset(w.PRESETS[2])
+st = m.mid()
+slots = m.measure_slots(st)
+m.set_chord_angle(st.sections[0], st.sections[0].chord, st.sections[0].angle + 4.0, 0.0)
+m.resnap(st, slots)
+for ei, (g, o) in m.measure_slots(st).items():
+    assert abs(g - slots[ei][0]) < 0.05 and abs(o - slots[ei][1]) < 0.05, (ei, g, o, slots[ei])
+print("slot snapping OK")
+
+# ------------------------------------------------------------------ wing tips trimmed into the endplate
+m = w.WingModel()
+m.load_preset(w.PRESETS[1])
+m.endplate.rear_curve_offset, m.endplate.rear_curve_start = 35.0, 40.0
+for ei in range(m.n_elem()):
+    yc, P0, P1, planar = m.tip_trim(ei)
+    yi, yo = m.endplate_faces_at(P1[:, 0], P1[:, 2])
+    assert np.all(P1[:, 1] >= yi - 1e-6) and np.all(P1[:, 1] <= yo + 1e-6), "tip end must stay inside the endplate"
+print("tip trim OK")
+
+# ------------------------------------------------------------------ nose cone + chassis profile import
+import nose_core as nc
+import profile_import as pi
+nm = nc.NoseModel()
+assert not nm.validity(), nm.validity()
+assert len(nm.report()) > 5
+with tempfile.TemporaryDirectory() as d:
+    dxf = os.path.join(d, "chassis.dxf")
+    W2, H2, R2 = 160.0, 280.0, 40.0                                 # half profile + centreline, LINE/ARC
+    ents = [("LINE", (0, 0, W2 - R2, 0)), ("ARC", (W2 - R2, R2, R2, 270, 360)), ("LINE", (W2, R2, W2, H2 - R2)),
+            ("ARC", (W2 - R2, H2 - R2, R2, 0, 90)), ("LINE", (W2 - R2, H2, 0, H2))]
+    txt = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    for kind, v in ents:
+        if kind == "LINE":
+            txt += f"0\nLINE\n8\n0\n10\n{v[0]}\n20\n{v[1]}\n30\n0\n11\n{v[2]}\n21\n{v[3]}\n31\n0\n"
+        else:
+            txt += f"0\nARC\n8\n0\n10\n{v[0]}\n20\n{v[1]}\n30\n0\n40\n{v[2]}\n50\n{v[3]}\n51\n{v[4]}\n"
+    txt += "0\nENDSEC\n0\nEOF\n"
+    open(dxf, "w").write(txt)
+    P, info = pi.import_profile(dxf)
+    assert abs(np.ptp(P[:, 0]) - 320) < 0.5 and abs(np.ptp(P[:, 1]) - 280) < 0.5, info
+    svg = os.path.join(d, "chassis.svg")
+    open(svg, "w").write('<svg xmlns="http://www.w3.org/2000/svg" width="300mm" height="300mm" viewBox="0 0 300 300">'
+                         '<path d="M 10 290 L 310 290 L 310 120 C 310 40 250 10 160 10 C 70 10 10 40 10 120 Z"/></svg>')
+    P2, info2 = pi.import_profile(svg)
+    assert abs(np.ptp(P2[:, 0]) - 300) < 0.5, info2
+    nm.set_profile(P, "chassis.dxf")
+    nm.nose.length, nm.nose.straight_len = 650.0, 40.0
+    root, files = nm.export(d)
+    assert any(f.endswith(".step") for f in files) and any("Nose_P0" in f for f in files), files
+    print(len(files), "files exported OK (nose cone)", nm.last_notes)
+
+# ------------------------------------------------------------------ one project file for all parts
+import project as pj
+proj = pj.AeroProject()
+proj.nose.set_profile(P, "chassis.dxf")
+proj.rear.settings.wing_gap_rear = 555.0
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "pkg.fwd.json")
+    proj.save(p)
+    q = pj.AeroProject()
+    q.load(p)
+    assert q.rear.settings.wing_gap_rear == 555.0 and q.nose.nose.profile_name == "chassis.dxf"
+    legacy = w.WingModel().to_dict()                                 # an old single-wing project file
+    q2 = pj.AeroProject()
+    q2.from_dict(legacy)
+    assert q2.rear.is_rear() and q2.front.settings.part == "front"
+print("project file OK")

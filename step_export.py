@@ -417,6 +417,16 @@ def _resample(seg, m):
 SPAN_STEP = 20.0     # mm between generated sections along the span
 
 
+def _refine_loop(P, k):
+    """Insert k-1 points between neighbours of an open aerofoil polyline with a chord-length cubic
+    spline (planar input stays planar)."""
+    P = np.asarray(P, float)
+    t = _chord_params(P)
+    tq = np.concatenate([np.linspace(t[i], t[i + 1], k, endpoint=False) for i in range(len(P) - 1)] + [[1.0]])
+    import wing_core
+    return np.column_stack([wing_core.natural_cubic(t, P[:, j], tq) for j in range(3)])
+
+
 def wing_bodies(model, both_sides=False, min_te=0.1):
     """Return [(name, sections)] in car coordinates (mm)."""
     import copy
@@ -435,7 +445,7 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
 
     bodies = []
     sts = m.stations_sorted()
-    ye = m.tip_extension_y()
+    breaks_ep = m.endplate_face_breaks()[0] if m.endplate.enabled else []
     for ei, e in enumerate(m.elements):
         e2 = copy.deepcopy(e)
         if e2.te_thickness < min_te:
@@ -450,15 +460,33 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
             # true aerofoil sections every <= SPAN_STEP mm: section PARAMETERS are interpolated
             # (monotone, no overshoot) instead of point positions, so thin trailing edges and
             # curled tips can never fold through themselves
+            trim = m.tip_trim(ei)
+            y_end = trim[0] if trim is not None else sts[-1].y
             ys = []
             for a_, b_ in zip(sts, sts[1:]):
-                k = max(1, int(math.ceil((b_.y - a_.y) / SPAN_STEP)))
-                ys.extend(np.linspace(a_.y, b_.y, k, endpoint=False))
-            ys.append(sts[-1].y)
+                if a_.y >= y_end - 1e-6:
+                    break
+                bb = min(b_.y, y_end)
+                k = max(1, int(math.ceil((bb - a_.y) / SPAN_STEP)))
+                ys.extend(np.linspace(a_.y, bb, k, endpoint=False))
+            ys.append(y_end)
             secs = [sec_of(m.section_points3d(ei, m.section_at(ei, y, smooth=True), y)) for y in ys]
-            # tip extension = its own straight (ruled) body: a curled tip turns sharply into it,
-            # which a smooth spanwise loft cannot follow without folding
-            ext = [secs[-1], sec_of(m.tip_extension_points(ei))] if ye is not None else None
+            # tip piece = its own straight (ruled) body from the last profile to the endplate mid-surface:
+            # a curled tip turns sharply into it, which a smooth spanwise loft cannot follow without folding
+            ext, ext_cap = None, None
+            if trim is not None:
+                yc_, P0, P1, planar = trim
+                if planar:                              # flat end face inside the plate (exact)
+                    ext = [secs[-1], sec_of(P1)]
+                else:                                   # end on the curved mid-surface: B-spline end cap,
+                    P0d = _refine_loop(P0, 4)           # dense loop so its edge hugs the cap surface
+                    P1d = P0d.copy()
+                    P1d[:, 1] = m.endplate_mid_y(P0d[:, 0], P0d[:, 2])
+                    ext = [sec_of(P0d), sec_of(P1d)]
+                    x0, x1 = float(P1[:, 0].min()) - 8.0, float(P1[:, 0].max()) + 8.0
+                    z0, z1 = float(P1[:, 2].min()) - 8.0, float(P1[:, 2].max()) + 8.0
+                    ext_cap = graph_cap(lambda x, z: m.endplate_mid_y(x, z), x0, x1, z0, z1,
+                                        breaks=[b for b in breaks_ep if x0 < b < x1]).mapped(car)
         finally:
             m.elements[ei] = saved
         if both_sides:
@@ -470,12 +498,13 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
                 bodies.append((e.name + "_R" if sign > 0 else e.name + "_L", secs))
                 bodies.append((e.name + "_L" if sign > 0 else e.name + "_R", list(reversed(mir))))
             if ext:
-                bodies.append((e.name + "_tip", ext))
-                bodies.append((e.name + "_tip_2", [[mirror(seg) for seg in sec] for sec in ext]))
+                bodies.append((e.name + "_tip", ext, {1: ext_cap} if ext_cap is not None else None))
+                bodies.append((e.name + "_tip_2", [[mirror(seg) for seg in sec] for sec in ext],
+                               {1: ext_cap.mapped(mirror)} if ext_cap is not None else None))
         else:
             bodies.append((e.name, secs))
             if ext:
-                bodies.append((e.name + "_tip", ext))
+                bodies.append((e.name + "_tip", ext, {1: ext_cap} if ext_cap is not None else None))
 
     ep = m.endplate
     if ep.enabled:
@@ -545,6 +574,12 @@ def wing_bodies(model, both_sides=False, min_te=0.1):
 
 def export_step(model, path, both_sides=False):
     bodies, notes = wing_bodies(model, both_sides)
+    write_step(path, model.settings.wing_name, bodies)
+    return [b[0] for b in bodies], notes
+
+
+def write_step(path, product_name, bodies, description="Front Wing Designer solid model"):
+    """Write closed bodies [(name, sections, caps or None)] (car coordinates, mm) to a STEP AP214 file."""
     w = StepWriter()
     breps = [build_body(w, name, secs, caps) for name, secs, caps in bodies]
     ctx_len = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
@@ -554,7 +589,7 @@ def export_step(model, path, both_sides=False):
     ctx = w.add(f"( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) "
                 f"GLOBAL_UNIT_ASSIGNED_CONTEXT((#{ctx_len},#{ctx_ang},#{ctx_sol})) REPRESENTATION_CONTEXT('','') )")
     origin = w.add(f"AXIS2_PLACEMENT_3D('',#{w.pt((0, 0, 0))},#{w.dir((0, 0, 1))},#{w.dir((1, 0, 0))})")
-    name = model.settings.wing_name.replace("'", "")
+    name = str(product_name).replace("'", "")
     rep = w.add(f"ADVANCED_BREP_SHAPE_REPRESENTATION('{name}',(#{origin},"
                 f"{','.join('#' + str(b) for b in breps)}),#{ctx})")
     app = w.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
@@ -568,9 +603,8 @@ def export_step(model, path, both_sides=False):
     pds = w.add(f"PRODUCT_DEFINITION_SHAPE('','',#{pd})")
     w.add(f"SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})")
     stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    head = ("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Front Wing Designer solid model'),'2;1');\n"
+    head = (f"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('{description}'),'2;1');\n"
             f"FILE_NAME('{os.path.basename(path)}','{stamp}',(''),(''),'Front Wing Designer','Front Wing Designer','');\n"
             "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
     with open(path, "w", encoding="ascii", newline="\n") as f:
         f.write(head + "\n".join(w.lines) + "\nENDSEC;\nEND-ISO-10303-21;\n")
-    return [b[0] for b in bodies], notes

@@ -18,7 +18,10 @@ import wing_core as w
 import step_export
 
 
-def check(path, expect, expected_vols=None):
+def check(path, expect, expected_vols=None, names=None):
+    """expected_vols: list (by solid order) or dict {body name: volume} (needs names)."""
+    if isinstance(expected_vols, dict):
+        expected_vols = [expected_vols.get(nm) for nm in names]
     r = STEPControl_Reader()
     assert r.ReadFile(path) == IFSelect_RetDone, "STEP read failed"
     r.TransferRoots()
@@ -69,22 +72,34 @@ for st in m4.stations_sorted():
 m4.apply_tip_curl([1, 2], 520, 60, 4); m4.apply_tip_curl([0], 590, -25, 3)
 m4.endplate.rear_curve_offset = 30; m4.endplate.footplate = True; m4.autofit_endplate()
 cases.append(("hill-climb: growing flaps, tip curl up/down, both sides", m4, True))
+m5 = w.WingModel(); m5.load_preset(w.PRESETS[2]); m5.apply_tip_curl([1, 2], 520, 40, 3)
+m5.endplate.thickness = 4.0; m5.endplate.rear_curve_offset = 70; m5.endplate.rear_curve_start = 30
+m5.endplate.cant_angle = 4; m5.autofit_endplate()
+cases.append(("thin curved endplate: tips end on its curved mid-surface", m5, True))
+m6 = w.WingModel(); m6.load_preset(w.PRESETS[1])
+(m6.endplate.toe_angle, m6.endplate.toe_pivot_pct, m6.endplate.rear_curve_offset, m6.endplate.rear_curve_start,
+ m6.endplate.front_curve_offset, m6.endplate.front_curve_end, m6.endplate.cant_angle) = w.EP_PLAN_PRESETS["S-curve (in at LE, out at TE)"]
+cases.append(("S-curve endplate (curves inboard of the tip)", m6, False))
+m7 = w.WingModel.new_rear(); m7.endplate.toe_angle = 3.0; m7.settings.rear_axle_x = 1200.0
+cases.append(("rear wing, toed endplates, both sides", m7, True))
 with tempfile.TemporaryDirectory() as d:
     for i, (label, mod, both) in enumerate(cases):
         p = os.path.join(d, f"t{i}.step")
         names, notes = step_export.export_step(mod, p, both_sides=both)
         print(f"{label}: {names}  ({os.path.getsize(p)//1024} kB)")
         exp = None
-        if i == 0:   # straight wing: volume = section area x span, endplate = outline area x thickness
-            import numpy as np
+        if i == 0:   # straight wing: volume = section area x span, endplate = outline area x thickness,
+            import numpy as np   # tip piece = end profile area x (distance to the endplate mid-plane)
             def area(X, Z): return 0.5 * abs(np.dot(X, np.roll(Z, -1)) - np.dot(Z, np.roll(X, -1)))
-            exp = []
-            for ei in range(mod.n_elem()):
+            exp = {}
+            for ei, e in enumerate(mod.elements):
                 A = [area(*mod.section_loop(ei, st.sections[ei])) for st in mod.stations_sorted()]
-                exp.append(np.trapezoid(A, [st.y for st in mod.stations_sorted()]))
+                exp[e.name] = np.trapezoid(A, [st.y for st in mod.stations_sorted()])
+                yc, P0, P1, planar = mod.tip_trim(ei)
+                exp[e.name + "_tip"] = A[-1] * float(np.mean(P1[:, 1] - P0[:, 1]))
             ol = mod.endplate_outline()
-            exp.append(area(ol[:, 0], ol[:, 1]) * mod.endplate.thickness)
-        check(p, len(names), exp)
+            exp["Endplate"] = area(ol[:, 0], ol[:, 1]) * mod.endplate.thickness
+        check(p, len(names), exp, names)
 # endplate / footplate shapes: a fixed random sweep (sharp corners, aerofoil noses, kinks, toe, cant)
 import random
 rnd = random.Random(7)
@@ -119,4 +134,18 @@ with tempfile.TemporaryDirectory() as d:
         print(f"endplate sweep {i}: {ep.shape}, {ep.section}, r={ep.corner_r}, t={ep.thickness}, "
               f"curves {ep.rear_curve_offset}/{ep.front_curve_offset}, footplate={ep.footplate}")
         check(p, len(keep))
+# nose cones (one solid each): volume must match the designed sections
+import nose_core as nc
+noses = []
+n1 = nc.NoseModel(); noses.append(("nose: default", n1))
+n2 = nc.NoseModel(); n2.nose.straight_len = 60; n2.nose.top_shape = "Von Karman (Haack)"
+n2.nose.plan_shape = "Elliptical"; n2.nose.bot_shape = "Straight (conical)"; noses.append(("nose: Haack/elliptic/straight + run", n2))
+n3 = nc.NoseModel(); n3.nose.top_shape = n3.nose.plan_shape = "Power series"; n3.nose.top_a = 0.5; n3.nose.plan_a = 0.4
+n3.nose.tip_squareness = 4.0; n3.settings.car_x_dir = w.CAR_X_DIRS[1]; noses.append(("nose: power series, +X forward", n3))
+with tempfile.TemporaryDirectory() as d:
+    for label, nm in noses:
+        root, files = nm.export(d, {k: k == "step" for k in nc.NOSE_EXPORT_OPTS})
+        p = [f for f in files if f.endswith(".step")][0]
+        print(f"{label}: {nm.last_notes}")
+        check(p, 1, [nm.volume()])
 print("STEP validation OK")
