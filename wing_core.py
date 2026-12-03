@@ -35,6 +35,12 @@ PRESETS = [
     "Three element (main + 2 flaps)",
     "Four element (main + 3 flaps)",
 ]
+REAR_PRESETS = [
+    "Rear: single element",
+    "Rear: two element (main + flap)",
+    "Rear: three element (main + 2 flaps)",
+]
+PARTS = {"front": "Front wing", "rear": "Rear wing", "nose": "Nose cone"}
 
 COMMON_NACA = ["0012", "2412", "4412", "4415", "6409", "6412", "6415", "8412", "9409"]
 COMMON_NACA5 = ["23012", "23015", "24012", "25012", "33012", "43012", "23112", "24112", "44112"]
@@ -45,7 +51,7 @@ PATH_REFS = ["Leading edge (0%)", "Quarter chord (25%)", "Mid chord (50%)",
 PATH_TYPES = ["Spline through all stations", "Straight (midplane -> endplate)"]
 SIDES = ["-Y side", "+Y side"]
 ALL_CURVES_DIR = "all_curves"
-PLACE_MODES = ["Offsets (wing coordinates + offset)", "Relative to car front"]
+PLACE_MODES = ["Offsets (wing coordinates + offset)", "Relative to car front", "Relative to rear axle"]
 CAR_X_DIRS = ["+X points rearward", "+X points forward"]
 EP_SHAPES = ["Rectangle", "Raked", "Custom"]
 EP_SECTIONS = ["Constant thickness", "Aerofoil (rounded LE)"]
@@ -57,6 +63,7 @@ EP_PLAN_PRESETS = {   # toe, pivot%, rear offset, rear start%, front offset, fro
     "Toe-out + outboard cant": (3.0, 0.0, 20.0, 50.0, 0.0, 25.0, 5.0),
 }
 PIVOTS = ["Leading edge", "Quarter chord", "Trailing edge"]
+MIN_TIP_PIECE = 1.0      # mm: shortest tip piece between the last profile and the endplate mid-surface
 PIVOT_FRAC = {"Leading edge": 0.0, "Quarter chord": 0.25, "Trailing edge": 1.0}
 
 
@@ -131,8 +138,9 @@ class Endplate:
     cant_angle: float = 0.0             # deg, + = top leans outboard
     section: str = "Constant thickness"
     n_slices: int = 7                   # horizontal section curves exported for lofting
-    extend_tips: bool = True            # curved endplate: export a tip-extension profile to trim
-    tip_margin: float = 3.0             # mm the extension goes past the furthest face point
+    extend_tips: bool = True            # run the wing tips into the endplate (solids stop on its mid-surface)
+    tip_margin: float = 3.0             # curves export: tip-extension profile this far past the face
+    auto_fit: bool = False              # re-fit the endplate around the profiles after every edit
 
 
 @dataclass
@@ -163,6 +171,19 @@ class Settings:
     wing_gap_front: float = 0.0         # wing front-most point this far behind the car front (mm)
     export_dir: str = ""
     step_both_sides: bool = False       # STEP: mirror to the full (two-sided) wing
+    # which wing of the car this is: "front" or "rear"
+    part: str = "front"
+    # placement relative to the rear axle (rear wing): rear wheel axis on the car centreline, in car CAD coords
+    rear_axle_x: float = 0.0
+    rear_axle_y: float = 0.0
+    rear_axle_z: float = 285.0
+    rear_axle_height: float = 285.0     # axle centre height above the ground (~ rear tyre radius)
+    wing_gap_rear: float = 0.0          # rear-most point of the wing this far BEHIND the rear axle (mm)
+    # rule checks (0 = not checked)
+    max_height: float = 0.0             # highest point above the ground (NCR: 900)
+    max_width: float = 0.0              # overall width, both sides (NCR rear aerofoil: 950)
+    max_overhang: float = 0.0           # rear-most point behind the rear axle (rear wing)
+    snap: bool = True                   # editing: flaps keep their slot gap / overlap, clean steps
 
 
 def _dc_from_dict(cls, d):
@@ -663,7 +684,51 @@ class WingModel:
         return copy.deepcopy(st[-1].sections[ei])
 
     # ---------------- presets ----------------
+    def is_rear(self) -> bool:
+        return getattr(self.settings, "part", "front") == "rear"
+
+    @classmethod
+    def new_rear(cls):
+        """A rear wing: two-element preset, placed from the rear axle, with the NCR rule checks on."""
+        m = cls()
+        s = m.settings
+        s.part = "rear"
+        s.wing_name = "RearWing_v1"
+        s.place_mode = PLACE_MODES[2]
+        s.max_height, s.max_width, s.max_overhang = 900.0, 950.0, 1000.0
+        s.wing_gap_rear = 600.0     # rear-most point 600 mm behind the axle (NCR limit is 1000 mm)
+        m.load_preset(REAR_PRESETS[1])
+        return m
+
+    def presets(self):
+        return REAR_PRESETS if self.is_rear() else PRESETS
+
+    def _load_rear_preset(self, name: str):
+        n = {REAR_PRESETS[0]: 1, REAR_PRESETS[1]: 2, REAR_PRESETS[2]: 3}.get(name, 2)
+        specs = {
+            1: [("Main", "6412", 340, 8.0)],
+            2: [("Main", "6412", 300, 6.0), ("Flap1", "6409", 160, 30.0)],
+            3: [("Main", "6412", 270, 5.0), ("Flap1", "6409", 140, 24.0), ("Flap2", "6409", 100, 42.0)],
+        }[n]
+        self.elements = [ElementDef(name=nm, code=code) for nm, code, _, _ in specs]
+        self._cache.clear()
+        mid = Station(name="Midplane", y=0.0, role="mid", sections=[])
+        for ch, ang in ((c, a) for _, _, c, a in specs):
+            mid.sections.append(Section(chord=ch, angle=ang, x_le=0.0, z_le=700.0))
+        self.stations = [mid]
+        for i in range(1, n):
+            self._place_after(i, mid, gap=12.0, overlap=15.0)
+        end = Station(name="Endplate", y=465.0, role="end", sections=copy.deepcopy(mid.sections))
+        self.stations.append(end)
+        ep = Endplate(shape="Rectangle", corner_r=10.0, thickness=10.0, margin_front=40.0, margin_rear=40.0,
+                      margin_top=40.0)
+        ep.z_bottom = round(self.lowest_element_z() - 180.0)
+        self.endplate = ep
+        self.autofit_endplate()
+
     def load_preset(self, name: str):
+        if name in REAR_PRESETS:
+            return self._load_rear_preset(name)
         n = {PRESETS[0]: 1, PRESETS[1]: 2, PRESETS[2]: 3, PRESETS[3]: 4}.get(name, 2)
         specs = {
             1: [("Main", "4412", 300, 3.0)],
@@ -692,15 +757,41 @@ class WingModel:
         cur.x_le = tx - overlap
         cur.z_le = tz + gap
         A = np.column_stack(self.section_loop(ei - 1, prev))
-        for _ in range(12):
+        for _ in range(20):
             B = np.column_stack(self.section_loop(ei, cur))
             d, _, _ = min_dist(A, B)
             if loops_intersect(A, B):
                 d = -d
             err = gap - d
-            if abs(err) < 0.02:
+            if abs(err) < 0.005:
                 break
             cur.z_le += err
+
+    # ---------------- slot snapping ----------------
+    def measure_slot(self, st: Station, ei: int):
+        """(gap, overlap) of element ei behind element ei-1 on plane st (gap < 0 = intersecting)."""
+        prev, cur = st.sections[ei - 1], st.sections[ei]
+        A = np.column_stack(self.section_loop(ei - 1, prev))
+        B = np.column_stack(self.section_loop(ei, cur))
+        d, _, _ = min_dist(A, B)
+        if loops_intersect(A, B):
+            d = -d
+        tx, _ = self.chord_point(prev, 1.0)
+        return float(d), float(tx - cur.x_le)
+
+    def measure_slots(self, st: Station):
+        return {ei: self.measure_slot(st, ei) for ei in range(1, self.n_elem())}
+
+    def resnap(self, st: Station, slots: dict, from_ei: int = 1):
+        """Put elements from_ei, from_ei+1 ... back at their slot (gap, overlap) behind the element in
+        front of them - flaps follow when the element ahead moves, turns or changes chord."""
+        for ei in range(max(1, from_ei), self.n_elem()):
+            if ei in slots:
+                g, o = slots[ei]
+                self._place_after(ei, st, float(g), float(o))
+
+    def lowest_z_on(self, st: Station, ei: int):
+        return float(self.section_points3d(ei, st.sections[ei], st.y)[:, 2].min())
 
     def place_element(self, ei: int, st: Station, gap: float, overlap: float):
         if ei <= 0:
@@ -1023,6 +1114,60 @@ class WingModel:
             shift = max(shift, float((yi - P[:, 1]).max()))
         return end.y + max(shift, 0.0) + ep.tip_margin
 
+    def endplate_mid_y(self, x, z):
+        """Unsigned Y of the endplate's mid-surface at (x, z)."""
+        y_in, _ = self.endplate_faces_y()
+        return y_in + self.endplate.thickness / 2.0 + self.endplate_dy(x, z)
+
+    def tips_into_endplate(self) -> bool:
+        ep = self.endplate
+        return bool(ep.enabled and ep.extend_tips)
+
+    def tip_end_y(self, P):
+        """Where the tip piece of profile P (N x 3) ends: on a PLANE through the endplate's mid-surface
+        over the tip footprint when that plane stays well inside the plate (an exact, flat end face),
+        otherwise on the curved mid-surface itself. -> (end Y per point, planar flag)."""
+        ym = self.endplate_mid_y(P[:, 0], P[:, 2])
+        if self.endplate_is_flat():
+            return ym, True
+        A = np.column_stack([np.ones(len(P)), P[:, 0], P[:, 2]])
+        xs = np.linspace(P[:, 0].min(), P[:, 0].max(), 60)
+        zs = np.linspace(P[:, 2].min(), P[:, 2].max(), 9)
+        GX, GZ = np.meshgrid(xs, zs)
+        gx, gz = GX.ravel(), GZ.ravel()
+        gm = self.endplate_mid_y(gx, gz)
+        G = np.column_stack([np.ones(len(gx)), gx, gz])
+        c, *_ = np.linalg.lstsq(G, gm, rcond=None)
+        dev = float(np.abs(G @ c - gm).max())
+        if dev <= 0.6 * float(self.endplate_half_thickness(gx).min()):
+            return A @ c, True
+        return ym, False
+
+    def tip_trim(self, ei: int):
+        """Element ei's tip piece: the profile at y_c carried straight outboard until it reaches the
+        middle of the endplate (so nothing pokes out of the endplate, a Combine gives one part and CFD
+        meshers see one closed shape) -> (y_c, start N x 3, end N x 3, planar end) in internal coords,
+        or None. y_c is the endplate plane, or a little further inboard where the endplate curves
+        inboard of the tip profile (the main loft then stops there)."""
+        if not self.tips_into_endplate():
+            return None
+        end = self.end()
+        yc = end.y
+        P = ye = None
+        planar = True
+        for _ in range(5):
+            P = self.section_points3d(ei, self.section_at(ei, yc, smooth=True), yc)
+            ye, planar = self.tip_end_y(P)
+            short = float((ye - P[:, 1]).min())
+            if short >= MIN_TIP_PIECE - 1e-6:
+                break
+            yc -= (MIN_TIP_PIECE - short) + 0.5
+        if yc <= self.mid().y + 1.0 or float((ye - P[:, 1]).min()) < 0.5 * MIN_TIP_PIECE:
+            return None
+        Q = P.copy()
+        Q[:, 1] = ye
+        return yc, P, Q, planar
+
     def tip_extension_points(self, ei: int):
         """Element ei's tip-extension profile: the (curled) endplate-plane profile moved outboard."""
         ye = self.tip_extension_y()
@@ -1119,14 +1264,23 @@ class WingModel:
             zb = float(self.endplate_vertices()[:, 1].min())
             lines.append(f"Endplate bottom (ride height ref): Z = {zb:.1f} mm"
                          + ("" if zb >= mc else f"   ** BELOW {mc:.0f} mm **"))
-            ye = self.tip_extension_y()
-            for nm, gle, gte in self.endplate_tip_gaps():
+            into = self.tips_into_endplate()
+            for ei, (nm, gle, gte) in enumerate(self.endplate_tip_gaps()):
                 flag = ""
                 if max(abs(gle), abs(gte)) > 2.0:
-                    flag = "   (covered by tip extension)" if ye is not None else "   ** tip not on endplate face **"
+                    flag = "   (tip runs into the endplate)" if into else "   ** tip not on endplate face **"
                 lines.append(f"Tip gap {nm} -> endplate face: LE {gle:+.1f}  TE {gte:+.1f} mm{flag}")
-            if ye is not None:
-                lines.append(f"Tip extension profile at |Y| = {ye:.1f} mm -> trim wing with endplate inner face")
+                if into:
+                    tr = self.tip_trim(ei)
+                    if tr is None:
+                        lines.append(f"   ** {nm}: tip cannot reach the endplate mid-surface **")
+                    elif tr[0] < self.end().y - 1e-6:
+                        lines.append(f"   {nm}: endplate curves inboard - wing stops at |Y| = {tr[0]:.1f} mm, "
+                                     f"tip piece runs on into the endplate")
+            if into:
+                lines.append("Solids: wing tips run into the endplate and stop on its mid-surface (no trimming needed)")
+        for txt, ok in self.rule_checks():
+            lines.append(txt + ("" if ok else "   ** OVER THE LIMIT **"))
         return lines
 
     # ---------------- placement in car coordinates ----------------
@@ -1138,8 +1292,22 @@ class WingModel:
             xs.append(float(self.endplate_outline()[:, 0].min()))
         return min(xs)
 
+    def wing_rear_x(self):
+        """Rear-most X (internal coords) of the whole wing assembly."""
+        xs = [float(self.section_loop(ei, st.sections[ei])[0].max())
+              for st in self.stations for ei in range(self.n_elem())]
+        if self.endplate.enabled:
+            xs.append(float(self.endplate_outline()[:, 0].max()))
+        return max(xs)
+
     def relative_to_front(self) -> bool:
-        return str(self.settings.place_mode).startswith("Relative")
+        return str(self.settings.place_mode).startswith("Relative to car front")
+
+    def relative_to_rear(self) -> bool:
+        return str(self.settings.place_mode).startswith("Relative to rear")
+
+    def car_dir(self) -> float:
+        return 1.0 if str(self.settings.car_x_dir).startswith("+X points rear") else -1.0
 
     def to_car(self, P):
         """Internal (x, y_unsigned, z) -> car CAD (X, Y, Z) in mm."""
@@ -1147,10 +1315,15 @@ class WingModel:
         s = self.settings
         sign = self.side_sign()
         if self.relative_to_front():
-            d = 1.0 if str(s.car_x_dir).startswith("+X points rear") else -1.0
+            d = self.car_dir()
             X = s.car_front_x + d * (P[:, 0] - self.wing_front_x() + s.wing_gap_front)
             Y = s.car_front_y + sign * P[:, 1]
             Z = (s.car_front_z - s.car_front_height) + P[:, 2]
+        elif self.relative_to_rear():
+            d = self.car_dir()
+            X = s.rear_axle_x + d * (P[:, 0] - self.wing_rear_x() + s.wing_gap_rear)
+            Y = s.rear_axle_y + sign * P[:, 1]
+            Z = (s.rear_axle_z - s.rear_axle_height) + P[:, 2]
         else:
             X = P[:, 0] + s.off_x
             Y = sign * P[:, 1] + s.off_y
@@ -1170,7 +1343,62 @@ class WingModel:
         C = self.to_car(np.vstack(pts))
         lo, hi = C.min(0), C.max(0)
         sw = self.to_car([[self.wing_front_x(), 0.0, 0.0]])[0]
-        return {"lo": lo, "hi": hi, "front_x": sw[0], "ground_z": sw[2], "centre_y": sw[1]}
+        sr = self.to_car([[self.wing_rear_x(), 0.0, 0.0]])[0]
+        return {"lo": lo, "hi": hi, "front_x": sw[0], "rear_x": sr[0], "ground_z": sw[2], "centre_y": sw[1]}
+
+    def from_car(self, C):
+        """Car CAD (X, Y, Z) -> internal (x, y_signed, z), i.e. the coordinates the views draw in."""
+        C = np.atleast_2d(np.asarray(C, float))
+        s = self.settings
+        if self.relative_to_front():
+            d = self.car_dir()
+            x = (C[:, 0] - s.car_front_x) / d + self.wing_front_x() - s.wing_gap_front
+            y = C[:, 1] - s.car_front_y
+            z = C[:, 2] - (s.car_front_z - s.car_front_height)
+        elif self.relative_to_rear():
+            d = self.car_dir()
+            x = (C[:, 0] - s.rear_axle_x) / d + self.wing_rear_x() - s.wing_gap_rear
+            y = C[:, 1] - s.rear_axle_y
+            z = C[:, 2] - (s.rear_axle_z - s.rear_axle_height)
+        else:
+            x, y, z = C[:, 0] - s.off_x, C[:, 1] - s.off_y, C[:, 2] - s.off_z
+        return np.column_stack([x, y, z])
+
+    def highest_z(self):
+        z = [float(self.section_points3d(ei, st.sections[ei], st.y)[:, 2].max())
+             for st in self.stations for ei in range(self.n_elem())]
+        if self.endplate.enabled:
+            z.append(float(self.endplate_outline()[:, 1].max()))
+        return max(z)
+
+    def half_width(self):
+        """Largest distance from the car centreline (endplate outer face included)."""
+        y = [float(np.abs(self.section_points3d(ei, st.sections[ei], st.y)[:, 1]).max())
+             for st in self.stations for ei in range(self.n_elem())]
+        if self.endplate.enabled:
+            ol = self.endplate_outline()
+            _, yo = self.endplate_faces_at(ol[:, 0], ol[:, 1])
+            y.append(float(np.max(np.abs(yo))))
+        return max(y)
+
+    def rule_checks(self):
+        """[(text, ok)] for the rule limits that are switched on (non-zero)."""
+        s = self.settings
+        out = []
+        if s.max_height > 0:
+            h = self.highest_z()
+            out.append((f"Highest point {h:.1f} mm above ground (max {s.max_height:.0f})", h <= s.max_height))
+        if s.max_width > 0:
+            w = 2.0 * self.half_width()
+            out.append((f"Overall width {w:.1f} mm, both sides (max {s.max_width:.0f})", w <= s.max_width))
+        if s.max_overhang > 0:
+            if self.relative_to_rear():
+                o = s.wing_gap_rear
+                out.append((f"Rear overhang {o:.1f} mm behind the rear axle (max {s.max_overhang:.0f})",
+                            o <= s.max_overhang))
+            else:
+                out.append(("Rear overhang: set Placement to 'Relative to rear axle' to check it", True))
+        return out
 
     # ---------------- serialisation ----------------
     def to_dict(self):
@@ -1198,6 +1426,10 @@ class WingModel:
         if any(len(s.sections) != len(elements) for s in stations):
             raise ValueError("Every plane must have one section per element")
         settings.side = SIDES[0] if str(settings.side).startswith("-") else SIDES[1]
+        if settings.part not in ("front", "rear"):
+            settings.part = "front"
+        if settings.place_mode not in PLACE_MODES:
+            settings.place_mode = PLACE_MODES[1] if str(settings.place_mode).startswith("Relative") else PLACE_MODES[0]
         self.settings, self.elements, self.stations = settings, elements, stations
         self.endplate = _dc_from_dict(Endplate, d.get("endplate"))
         self._cache.clear()
@@ -1211,7 +1443,9 @@ class WingModel:
             self.from_dict(json.load(f))
 
     # ---------------- export ----------------
-    def export(self, folder: str, opts: dict | None = None):
+    def export(self, folder: str, opts: dict | None = None, project=None):
+        """Write every curve / solid of this wing into folder/<wing name>/.
+        project: the AeroProject this wing belongs to - its .fwd.json then holds all parts."""
         o = {"profiles": True, "endplate": True, "footplate": True, "paths": True,
              "guides": self.settings.export_guides, "json": True, "csv": True, "readme": True,
              "all_curves": True, "macro": True, "step": True}
@@ -1275,6 +1509,14 @@ class WingModel:
                         pts = pts[:-1]
                     write(os.path.join("profiles", f"P{len(sts):02d}_TipExtension_E{ei+1}_{safe_name(e.name)}.txt"),
                           pts, close=sharp or s.close_blunt_te)
+            if self.tips_into_endplate() and not self.endplate_is_flat():
+                for ei, e in enumerate(self.elements):    # the tip already cut on the endplate mid-surface
+                    tr = self.tip_trim(ei)
+                    if tr is not None:
+                        pts = tr[2]
+                        sharp = np.linalg.norm(pts[0] - pts[-1]) < 1e-6
+                        write(os.path.join("profiles", f"TipTrim_E{ei+1}_{safe_name(e.name)}.txt"),
+                              pts[:-1] if sharp else pts, close=True)
         if self.endplate.enabled:
             if o["endplate"]:
                 ol = self.endplate_outline()
@@ -1316,7 +1558,10 @@ class WingModel:
         if o["json"]:
             p = os.path.join(root, f"{safe_name(s.wing_name)}.fwd.json")
             os.makedirs(root, exist_ok=True)
-            self.save(p)
+            if project is not None:
+                project.save(p)
+            else:
+                self.save(p)
             written.append(p)
         if o["csv"]:
             p = os.path.join(root, "section_table.csv")
@@ -1382,7 +1627,14 @@ def solidworks_guide(model: WingModel | None = None) -> str:
                      f"{s.car_front_z:g}) mm, {s.car_x_dir}, wing front {s.wing_gap_front:g} mm behind it,\n"
                      f"ground at Z = {s.car_front_z - s.car_front_height:g} mm. The curves import straight onto "
                      f"the car - no moving needed.\n")
-    return f"""FRONT WING DESIGNER - SOLIDWORKS IMPORT GUIDE
+    elif model is not None and model.relative_to_rear():
+        s = model.settings
+        placement = (f"Placed relative to the rear axle: axle point ({s.rear_axle_x:g}, {s.rear_axle_y:g}, "
+                     f"{s.rear_axle_z:g}) mm, {s.car_x_dir}, wing rear {s.wing_gap_rear:g} mm behind it,\n"
+                     f"ground at Z = {s.rear_axle_z - s.rear_axle_height:g} mm. The curves import straight onto "
+                     f"the car - no moving needed.\n")
+    title = "REAR WING" if (model is not None and model.is_rear()) else "FRONT WING"
+    return f"""FRONT WING DESIGNER - {title} - SOLIDWORKS IMPORT GUIDE
 =============================================
 
 Coordinates: X rearward, Y lateral (car centreline Y = 0), Z up (ground Z = 0).

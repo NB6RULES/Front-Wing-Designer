@@ -36,6 +36,9 @@ jobs:
         run: |
           python tests/smoke_test.py
 
+      - name: CFD case writer + log parser tests
+        run: python tests/cfd_test.py
+
       - name: AI assistant tests (fake provider servers, DPAPI key storage)
         run: python tests/ai_test.py
 
@@ -72,9 +75,9 @@ jobs:
             ${{ github.event.head_commit.message }}
 
             ---
-            **AI edition** (branch `ai-assistant`): everything in the normal app plus an **AI** tab -
-            paste your own Anthropic / OpenAI / Gemini (or OpenAI-compatible) API key, describe the wing
-            (optionally attach photos) and it builds the project JSON for you.
+            **AI edition** (branch `ai-assistant`): everything in the normal app plus the **AI designer** -
+            paste your own Anthropic / OpenAI / Gemini (or OpenAI-compatible) API key, describe the front
+            wing, rear wing or nose cone (optionally attach photos) and it builds it for you.
             Download **FrontWingDesigner-AI.exe** below and run it - no install needed. It updates itself
             to newer AI builds only (the stable app stays separate).
             Windows SmartScreen may warn because the EXE is unsigned: More info > Run anyway.

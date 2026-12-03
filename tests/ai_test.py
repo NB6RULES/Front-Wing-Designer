@@ -13,15 +13,23 @@ os.environ["APPDATA"] = tempfile.mkdtemp()          # history + settings go to a
 
 import ai_assistant as ai                              # noqa: E402
 import wing_core as w                                  # noqa: E402
-from dataclasses import fields                         # noqa: E402
+import nose_core as nc                                 # noqa: E402
+from project import AeroProject                        # noqa: E402
+from dataclasses import fields, asdict                 # noqa: E402
 
 # ---------------------------------------------------------------- 1. every field is documented
 for cls in (w.ElementDef, w.Section, w.Endplate, w.Settings):
     missing = [f.name for f in fields(cls) if f.name not in ai.FIELD_DOCS[cls.__name__]]
     assert not missing, f"{cls.__name__} fields missing from ai_assistant.FIELD_DOCS: {missing}"
+missing = [f.name for f in fields(nc.NoseCone) if f.name not in ai.NOSE_DOCS and f.name not in ai.NOSE_KEEP]
+assert not missing, f"NoseCone fields missing from ai_assistant.NOSE_DOCS: {missing}"
 sp = ai.system_prompt()
 assert len(sp) < 20000, len(sp)
-print(f"system prompt OK ({len(sp)} chars)")
+spr = ai.system_prompt("rear")
+assert "REAR wing" in spr and "RW_example" in spr and len(spr) < 20000, len(spr)
+spn = ai.nose_system_prompt()
+assert "NOSE CONE" in spn and len(spn) < 12000, len(spn)
+print(f"system prompts OK (front {len(sp)}, rear {len(spr)}, nose {len(spn)} chars)")
 
 # ---------------------------------------------------------------- 2. build + check
 cur = w.WingModel(); cur.load_preset(w.PRESETS[2])
@@ -103,9 +111,87 @@ for broken, what in [({"notes": "x"}, "project"), ({"project": {"elements": [], 
 assert ai.parse_json_text('Here:\n```json\n{"a": 1}\n```') == {"a": 1}
 print("build / check / parse OK")
 
+# ---------------------------------------------------------------- 2b. car placement is never changed by the AI
+car = w.WingModel(); car.load_preset(w.PRESETS[1]); cs = car.settings
+cs.place_mode = w.PLACE_MODES[1]
+cs.car_front_x, cs.car_front_y, cs.car_front_z, cs.car_front_height = 3601.46, 497.31, 321.04, 275.44
+cs.car_x_dir, cs.wing_gap_front = w.CAR_X_DIRS[1], 0.0
+sneaky = copy.deepcopy(ai.EXAMPLE)
+sneaky["project"]["settings"] = {"wing_name": "FW_sneaky", "place_mode": w.PLACE_MODES[0], "car_front_x": 0,
+                                 "car_x_dir": w.CAR_X_DIRS[0], "wing_gap_front": 25, "max_width": 5000}
+m, log = ai.build_model(sneaky, car, edit_current=False)
+assert (m.settings.place_mode, m.settings.car_front_x, m.settings.car_front_y, m.settings.car_front_z,
+        m.settings.car_front_height, m.settings.car_x_dir, m.settings.wing_gap_front) == \
+    (w.PLACE_MODES[1], 3601.46, 497.31, 321.04, 275.44, w.CAR_X_DIRS[1], 0.0), asdict(m.settings)
+assert m.settings.wing_name == "FW_sneaky" and m.settings.max_width == 0.0
+assert any("kept your car placement" in l for l in log), log
+print("car placement protected OK")
+
+# ---------------------------------------------------------------- 2c. rear wing
+rear_cur = w.WingModel.new_rear()
+rear_cur.settings.rear_axle_x = 1.46
+m, log = ai.build_model(ai.EXAMPLE_REAR, rear_cur, edit_current=False)
+errs, warns, summ = ai.check_design(m)
+assert not errs, errs
+assert m.settings.part == "rear" and m.relative_to_rear() and m.settings.rear_axle_x == 1.46
+assert any(l.startswith("rules OK") for l in summ), summ
+assert m.highest_z() <= 900 and 2 * m.half_width() <= 950 + 1e-6
+print("rear wing example:", summ[0], "|", [l for l in summ if l.startswith("rules")][0])
+wide = copy.deepcopy(ai.EXAMPLE_REAR)
+for st in wide["project"]["stations"]:
+    if st["role"] == "end":
+        st["y"] = 600
+m, _ = ai.build_model(wide, rear_cur, edit_current=False)
+errs, _, _ = ai.check_design(m)
+assert any("Overall width" in e and "rule limit" in e for e in errs), errs
+ctx = ai.design_context(rear_cur)
+assert "[rule OK] Highest point" in ctx, ctx[-400:]
+print("rear wing rule checks OK")
+
+# ---------------------------------------------------------------- 2d. nose cone
+proj = AeroProject()
+fs = proj.front.settings
+fs.place_mode = w.PLACE_MODES[1]
+fs.car_front_x, fs.car_front_y, fs.car_front_z, fs.car_front_height = 3601.46, 497.31, 321.04, 275.44
+fs.car_x_dir = w.CAR_X_DIRS[1]
+proj.sync_car_reference(proj.front)
+NOSE = {"notes": "slender 800 mm nose", "nose": {"length": 800, "tip_z": 330, "bulk_bottom_z": 300,
+                                                 "top_shape": "von karman",
+                                                 "plan_shape": "Elliptical", "tip_squareness": 9,
+                                                 "profile": [[0, 0]], "colour": "red"},
+        "nose_name": "Nose AI/1"}
+nm, log = ai.build_nose(NOSE, proj.nose)
+assert nm.nose.length == 800 and nm.nose.top_shape == "Von Karman (Haack)" and nm.nose.plan_shape == "Elliptical"
+assert nm.nose.tip_squareness == 6.0 and nm.settings.nose_name == "Nose_AI_1"
+assert nm.nose.profile == proj.nose.nose.profile and nm.settings.car_front_x == 3601.46
+assert any("limited" in l for l in log) and any("unknown nose field" in l for l in log), log
+errs, warns, summ = ai.check_nose(nm, proj)
+assert not errs, errs
+print("nose:", summ[0], "|", summ[-1])
+bad_nose = {"notes": "", "nose": {"bulk_bottom_z": -30}}
+nm2, _ = ai.build_nose(bad_nose, proj.nose)
+errs, _, _ = ai.check_nose(nm2, proj)
+assert any("below the ground" in e for e in errs), errs
+low = {"notes": "", "nose": {"length": 800, "tip_z": 200, "bulk_bottom_z": 100}}   # sits on the front wing
+nm3, _ = ai.build_nose(low, proj.nose)
+errs, _, _ = ai.check_nose(nm3, proj)
+assert any("clears the front wing" in e for e in errs), errs
+ctxn = ai.nose_context(proj.nose, proj)
+assert "CURRENT NOSE" in ctxn and "Chassis front profile" in ctxn and '"profile"' not in ctxn
+for broken in ({"notes": "x"}, {"nose": {"top_shape": "zigzag"}}, {"nose": {"length": "long"}}):
+    try:
+        ai.build_nose(broken, proj.nose)
+        raise AssertionError("should have failed: " + json.dumps(broken))
+    except ValueError:
+        pass
+print("nose build / check OK")
+
 # ---------------------------------------------------------------- 3. providers vs a fake server
 GOOD = json.dumps(HC)
 BAD = json.dumps(bad)
+REAR = json.dumps(ai.EXAMPLE_REAR)
+NOSE_GOOD = json.dumps(NOSE)
+NOSE_BAD = json.dumps(bad_nose)
 seen = []
 
 
@@ -156,6 +242,21 @@ class Fake(BaseHTTPRequestHandler):
                 return self._send(400, {"error": {"message": "response_format not supported"}})
             return self._send(200, {"choices": [{"message": {"content": "```json\n" + GOOD + "\n```"},
                                                  "finish_reason": "stop"}]})
+        if p == "/antnose/messages":
+            assert body["tool_choice"] == {"type": "tool", "name": ai.NOSE_TOOL_NAME}
+            assert "NOSE CONE" in body["system"]
+            last = body["messages"][-1]["content"][0]
+            first = last.get("type") != "tool_result"
+            if first:
+                assert "CURRENT NOSE" in body["messages"][0]["content"][-1]["text"]
+            obj = json.loads(NOSE_BAD if first else NOSE_GOOD)
+            return self._send(200, {"content": [{"type": "tool_use", "id": "tn_1", "name": ai.NOSE_TOOL_NAME,
+                                                 "input": obj}],
+                                    "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        if p == "/oairear/responses":
+            assert "REAR wing" in body["instructions"]
+            return self._send(200, {"status": "completed", "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": REAR}]}], "usage": {"input_tokens": 1, "output_tokens": 2}})
         if p == "/err/messages":
             return self._send(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})
         self._send(404, {"error": {"message": "no route " + p}})
@@ -207,6 +308,24 @@ try:
     raise AssertionError("401 not raised")
 except ai.AIError as ex:
     assert "not accepted" in str(ex) and "invalid x-api-key" in str(ex), ex
+# rear wing + nose sessions: results land in the right part of a COMPLETE saved project
+s = ai.Session()
+res = s.generate("OpenAI (GPT)", "model-a", "k", U + "/oairear", "2 element rear wing", [], proj.rear, True,
+                 part="rear", project=proj)
+assert res["model"] is not None and not res["errors"] and res["part"] == "rear", res["problem"]
+Q = AeroProject(); Q.load(res["saved"])
+assert Q.rear.settings.wing_name == "RW_example" and Q.front.settings.wing_name == proj.front.settings.wing_name
+assert Q.active == "rear" and Q.front.settings.car_front_x == 3601.46 and Q.rear.settings.car_front_x == 3601.46
+assert Q.rear.settings.rear_axle_x == proj.rear.settings.rear_axle_x
+res = s.generate("Anthropic (Claude)", "model-a", "k", U + "/antnose", "slender nose", [], proj.nose, True,
+                 part="nose", project=proj)
+assert res["model"] is not None and not res["errors"] and res["attempts"] == 2, (res["problem"], res["errors"])
+Q = AeroProject(); Q.load(res["saved"])
+assert Q.nose.nose.length == 800 and Q.active == "nose" and Q.nose.settings.car_front_x == 3601.46
+assert Q.rear.settings.wing_name == proj.rear.settings.wing_name
+hist = [x for x in seen if x[0] == "POST" and x[1] == "/antnose/messages"][0][3]["messages"][0]["content"][-1]["text"]
+assert "[rear wing] user: 2 element rear wing" in hist, hist[:300]
+print("rear wing + nose sessions OK (saved as full projects)")
 srv.shutdown()
 print("providers + repair round OK")
 

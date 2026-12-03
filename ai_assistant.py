@@ -1,6 +1,10 @@
 """
 ai_assistant.py - "describe it, get a wing": AI design assistant for Front Wing Designer.
 
+It designs the part you are on: the front wing, the rear wing (same project format, rear-wing
+rules of thumb and rule checks) or the nose cone (its shape numbers; the imported chassis profile
+and the car placement are always kept by the app).
+
 The user brings their own API key (Anthropic, OpenAI, Google Gemini or any OpenAI-compatible
 endpoint).  A request = system prompt (project format + design rules) + the current design JSON
 (optional) + the user's words + optional reference photos.  The model answers with
@@ -35,8 +39,16 @@ import numpy as np
 import wing_core as wc
 from wing_core import (WingModel, ElementDef, Section, Endplate, Settings, AIRFOIL_KINDS, EP_SHAPES,
                        EP_SECTIONS, EP_PLAN_PRESETS, SIDES, PLACE_MODES, CAR_X_DIRS)
+from nose_core import NoseModel, NoseCone, GUIDE_SHAPES
 
 TOOL_NAME = "submit_wing_design"
+NOSE_TOOL_NAME = "submit_nose_design"
+PART_NAMES = {"front": "front wing", "rear": "rear wing", "nose": "nose cone"}
+# car placement + rule limits belong to the user's car / rules: the AI never changes them
+PROTECTED_SETTINGS = ("part", "place_mode", "car_front_x", "car_front_y", "car_front_z", "car_front_height",
+                      "car_x_dir", "wing_gap_front", "rear_axle_x", "rear_axle_y", "rear_axle_z",
+                      "rear_axle_height", "wing_gap_rear", "max_height", "max_width", "max_overhang",
+                      "off_x", "off_y", "off_z", "export_dir")
 ANTHROPIC_VERSION = "2026-10-21"
 MAX_TOKENS = 32000
 TIMEOUT = 600
@@ -246,6 +258,7 @@ FIELD_DOCS = {
         "n_slices": "export only (leave as is)",
         "extend_tips": "export only (leave true)",
         "tip_margin": "export only (leave as is)",
+        "auto_fit": "editor setting: keep the endplate fitted while editing (keep)",
     },
     "Settings": {
         "wing_name": "name used for exported files",
@@ -261,18 +274,28 @@ FIELD_DOCS = {
         "decimals": "export setting, keep",
         "delimiter": "export setting, keep",
         "close_blunt_te": "export setting, keep",
-        "off_x": "placement offset, keep unless asked",
-        "off_y": "placement offset, keep unless asked",
-        "off_z": "placement offset, keep unless asked",
-        "place_mode": f"placement mode, keep unless asked ({PLACE_MODES})",
-        "car_front_x": "car CAD placement, keep unless asked",
-        "car_front_y": "car CAD placement, keep unless asked",
-        "car_front_z": "car CAD placement, keep unless asked",
-        "car_front_height": "car CAD placement, keep unless asked",
-        "car_x_dir": f"car CAD placement, keep unless asked ({CAR_X_DIRS})",
-        "wing_gap_front": "wing front this far behind the car front, mm",
+        "off_x": "car placement (kept by the app)",
+        "off_y": "car placement (kept by the app)",
+        "off_z": "car placement (kept by the app)",
+        "place_mode": f"car placement mode, kept by the app ({PLACE_MODES})",
+        "car_front_x": "car placement (kept by the app)",
+        "car_front_y": "car placement (kept by the app)",
+        "car_front_z": "car placement (kept by the app)",
+        "car_front_height": "car placement (kept by the app)",
+        "car_x_dir": f"car placement, kept by the app ({CAR_X_DIRS})",
+        "wing_gap_front": "front wing: its front-most point this far behind the car front, mm (kept by the app)",
         "export_dir": "keep",
         "step_both_sides": "STEP export of the full (mirrored) wing",
+        "part": "front or rear - set by the app",
+        "rear_axle_x": "rear wing car placement (kept by the app)",
+        "rear_axle_y": "rear wing car placement (kept by the app)",
+        "rear_axle_z": "rear wing car placement (kept by the app)",
+        "rear_axle_height": "rear wing car placement (kept by the app)",
+        "wing_gap_rear": "rear wing: its rear-most point this far behind the rear axle, mm (kept by the app)",
+        "max_height": "rule limit: highest point above the ground, mm (0 = not checked; set by the user)",
+        "max_width": "rule limit: overall width of both sides, mm (0 = not checked; set by the user)",
+        "max_overhang": "rule limit: rear-most point behind the rear axle, mm (0 = not checked; set by the user)",
+        "snap": "editor setting (keep)",
     },
 }
 
@@ -324,6 +347,43 @@ Design rules of thumb (the user's numbers always win):
 - Main plane aerofoils: NACA 4412 / 6412 / 23012 style; flaps: 6409 / 8412 / 9409 style.
   te_thickness 0.5-1.0 mm."""
 
+GUIDE_REAR = """\
+Design rules of thumb for a REAR wing (the user's numbers always win):
+- Single-seater (F4 / hill climb) rear wing: 1-3 inverted elements, high above the ground and out of
+  ground effect. Main plane LE z about 600-760 mm; the highest point (flap TE / endplate top) must stay
+  under the max_height rule (often 900 mm above the ground).
+- Width: overall width of both sides = 2 x (end-plane y + endplate thickness) must stay within
+  max_width (often 950 mm): end plane y about 460-470 mm with a 10 mm endplate.
+- Main chord 250-340 mm, flaps 40-60 % of the main chord. Angles: main 4-10 deg, Flap1 20-40 deg,
+  Flap2 35-55 deg. Slot gap 8-15 mm, overlap 10-20 mm.
+- Normally a straight, untwisted wing: the same sections on the mid and end planes (no tip curl,
+  no planform op); add planes only for a real change along the span (e.g. a lower-angle centre).
+- Endplate: big and rectangular ("Rectangle", corner_r 5-20), 8-12 mm thick, no footplate. It
+  reaches 150-200 mm below the lowest element (z_bottom) and 30-50 mm above the highest point
+  (margins + autofit_endplate). Do NOT use a ride_height op: the height comes from z_le.
+- The app places the rear wing on the car from the rear axle (Export tab) and keeps that placement.
+- Main plane aerofoils: NACA 6412 / 4412 / 23012 style; flaps 6409 / 8412 / 9409; te_thickness 0.5-1.0 mm."""
+
+EXAMPLE_REAR = {
+    "notes": "Two-element rear wing: 300 mm main at 6 deg, 160 mm flap at 30 deg, 12 mm slot gap, "
+             "950 mm overall width, rectangular endplates.",
+    "project": {
+        "settings": {"wing_name": "RW_example"},
+        "elements": [
+            {"name": "Main", "kind": "NACA 4-digit", "code": "6412", "inverted": True, "te_thickness": 0.8},
+            {"name": "Flap1", "kind": "NACA 4-digit", "code": "6409", "inverted": True, "te_thickness": 0.8}],
+        "stations": [
+            {"name": "Midplane", "y": 0, "role": "mid", "sections": [
+                {"chord": 300, "angle": 6.0, "x_le": 0, "z_le": 700}, {"chord": 160, "angle": 30}]},
+            {"name": "Endplate", "y": 465, "role": "end", "sections": [
+                {"chord": 300, "angle": 6.0, "x_le": 0, "z_le": 700}, {"chord": 160, "angle": 30}]}],
+        "endplate": {"enabled": True, "shape": "Rectangle", "corner_r": 10, "thickness": 10, "footplate": False,
+                     "section": "Constant thickness", "z_bottom": 520, "margin_front": 40, "margin_rear": 40,
+                     "margin_top": 40}},
+    "ops": [{"op": "place", "element": "Flap1", "gap": 12, "overlap": 15, "planes": "all"},
+            {"op": "autofit_endplate"}],
+}
+
 EXAMPLE = {
     "notes": "Two-element example: main 280 mm, flap 70 mm at the centre growing to 130 mm at the endplate, "
              "10 mm slot gap, raked endplate with a 30 mm rear kick, endplate bottom 60 mm above the ground.",
@@ -358,10 +418,13 @@ def _field_reference():
     return "\n".join(out)
 
 
-def system_prompt() -> str:
+def system_prompt(part: str = "front") -> str:
+    rear = part == "rear"
+    what = "REAR wing" if rear else "FRONT wing"
     return f"""You are the design assistant built into Front Wing Designer, a tool that models
-multi-element racing-car front wings and exports them to SolidWorks / STEP / Star-CCM+.
-Turn the user's request (and any reference photos) into a complete wing project.
+multi-element racing-car wings and nose cones and exports them to SolidWorks / STEP / Star-CCM+.
+You are designing the {what}. Turn the user's request (and any reference photos) into a complete
+{what.lower()} project.
 
 ANSWER FORMAT
 Reply with ONE JSON object (no prose around it, no comments inside):
@@ -392,18 +455,18 @@ PROJECT FORMAT
 BUILD OPERATIONS
 {OPS_DOC}
 
-{GUIDE}
+{GUIDE_REAR if rear else GUIDE}
 
 EDITING
 - When the message contains a CURRENT DESIGN, change only what the user asks for, keep everything
-  else (copy unchanged values), and return the COMPLETE project, never a diff. Keep "settings"
-  (especially the car placement) unless asked. Its flaps already sit at their gaps: keep their
+  else (copy unchanged values), and return the COMPLETE project, never a diff. The car placement
+  and the rule limits in "settings" are kept by the app whatever you send. Its flaps already sit at their gaps: keep their
   x_le / z_le, or re-place them with "place" ops whenever you change a chord, angle or the
   element in front.
 - If the app reports problems with your design, fix them and send the complete corrected answer.
 
 EXAMPLE ANSWER
-{json.dumps(EXAMPLE, separators=(",", ":"))}
+{json.dumps(EXAMPLE_REAR if rear else EXAMPLE, separators=(",", ":"))}
 """
 
 
@@ -434,6 +497,8 @@ def design_context(m: WingModel) -> str:
             lines.append(f"[{st.name}, y={st.y:.0f}] " + " | ".join(r for r in rep if r.startswith(("Gap", "Lowest element point on"))))
         except Exception:
             pass
+    for txt, ok in m.rule_checks():
+        lines.append(("[rule OK] " if ok else "[rule FAILS] ") + txt)
     meas = "\n".join(lines)
     return ("CURRENT DESIGN (edit this unless the user asks for a new design):\n"
             + json.dumps(d, separators=(",", ":"))
@@ -483,7 +548,7 @@ def _friendly_http(code, raw, url):
 
 
 # =============================================================================  providers
-def _anthropic_messages(conv):
+def _anthropic_messages(conv, tool_name=TOOL_NAME):
     msgs = []
     for t in conv:
         if t["role"] == "user":
@@ -499,7 +564,7 @@ def _anthropic_messages(conv):
         else:
             if t.get("tool_id"):
                 msgs.append({"role": "assistant", "content": [
-                    {"type": "tool_use", "id": t["tool_id"], "name": TOOL_NAME, "input": t["obj"]}]})
+                    {"type": "tool_use", "id": t["tool_id"], "name": tool_name, "input": t["obj"]}]})
             else:
                 msgs.append({"role": "assistant", "content": [{"type": "text", "text": t["raw"]}]})
     return msgs
@@ -514,14 +579,25 @@ TOOL_SCHEMA = {
     },
     "required": ["notes", "project", "ops"],
 }
+NOSE_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "notes": {"type": "string", "description": "Short summary for the user: what was designed, key numbers, assumptions."},
+        "nose": {"type": "object", "description": "Nose cone parameters (length, tip_z, shapes ...)."},
+        "nose_name": {"type": "string", "description": "Optional new name for the exported files."},
+    },
+    "required": ["notes", "nose"],
+}
+TOOLS = {"wing": (TOOL_NAME, "Submit the complete wing design.", TOOL_SCHEMA),
+         "nose": (NOSE_TOOL_NAME, "Submit the nose cone design.", NOSE_TOOL_SCHEMA)}
 
 
 def call_anthropic(cfg, conv, system):
+    tname, tdesc, tschema = TOOLS[cfg.get("tool", "wing")]
     body = {"model": cfg["model"], "max_tokens": MAX_TOKENS, "system": system,
-            "messages": _anthropic_messages(conv),
-            "tools": [{"name": TOOL_NAME, "description": "Submit the complete front wing design.",
-                       "input_schema": TOOL_SCHEMA}],
-            "tool_choice": {"type": "tool", "name": TOOL_NAME}}
+            "messages": _anthropic_messages(conv, tname),
+            "tools": [{"name": tname, "description": tdesc, "input_schema": tschema}],
+            "tool_choice": {"type": "tool", "name": tname}}
     r = _http("POST", cfg["base"].rstrip("/") + "/messages",
               {"x-api-key": cfg["key"], "anthropic-version": ANTHROPIC_VERSION}, body)
     usage = r.get("usage", {})
@@ -789,9 +865,18 @@ def build_model(resp: dict, current: WingModel | None, edit_current: bool):
         raise ValueError("'project' is missing or not an object")
     proj = copy.deepcopy(proj)
     log = []
-    # settings: the user's own placement / export settings are the base, the AI's on top
+    # settings: the user's own placement / export settings are the base, the AI's on top - except the
+    # car placement and the rule limits, which always stay the user's
     base_set = asdict(current.settings) if current is not None else {}
-    proj["settings"] = {**base_set, **(proj.get("settings") or {})}
+    ai_set = proj.get("settings") if isinstance(proj.get("settings"), dict) else {}
+    merged = {**base_set, **ai_set}
+    changed = [k for k in PROTECTED_SETTINGS if k in base_set and k in ai_set and ai_set[k] != base_set[k]]
+    for k in PROTECTED_SETTINGS:
+        if k in base_set:
+            merged[k] = base_set[k]
+    if changed:
+        log.append("kept your car placement / rule limits (" + ", ".join(changed) + ")")
+    proj["settings"] = merged
     if edit_current and current is not None and isinstance(proj.get("endplate"), dict):
         proj["endplate"] = {**asdict(current.endplate), **proj["endplate"]}
     # elements: restore imported .dat coordinates the prompt left out
@@ -932,6 +1017,13 @@ def check_design(m: WingModel):
                                     "plane - add an 'autofit_endplate' op")
         except Exception:
             pass
+    for txt, ok in m.rule_checks():
+        if ok:
+            continue
+        if txt.startswith("Rear overhang"):          # set by the placement (Export tab), not by the design
+            warnings.append(txt + " - the overhang comes from the placement in the Export tab")
+        else:
+            errors.append(txt + " - change the design to meet this rule limit (set by the user in the Wing tab)")
     mid, end = m.mid(), m.end()
     summ = [f"{m.n_elem()} elements: " + ", ".join(
                 f"{e.name} {m.elements[i].code if e.kind.startswith('NACA') else e.kind} "
@@ -944,7 +1036,238 @@ def check_design(m: WingModel):
         summ.append(f"endplate {v[:, 0].max() - v[:, 0].min():.0f} x {v[:, 1].max() - v[:, 1].min():.0f} mm, "
                     f"{m.endplate.thickness:.0f} mm thick, bottom Z {v[:, 1].min():.0f} mm"
                     + (", footplate" if m.endplate.footplate else ""))
+    rules = [txt for txt, ok in m.rule_checks() if ok and not txt.startswith("Rear overhang: set")]
+    if rules:
+        summ.append("rules OK: " + "; ".join(rules))
     return errors, warnings, summ
+
+
+# =============================================================================  nose cone
+NOSE_DOCS = {
+    "length": "overall length, tip to the chassis front face, mm",
+    "straight_len": "parallel run just ahead of the chassis front face, mm (0 = none)",
+    "bulk_bottom_z": "height of the chassis front profile's lowest point above the ground, mm (where the chassis "
+                     "is: keep unless the user says otherwise)",
+    "tip_z": "nose tip height above the ground, mm (between the chassis profile's bottom and top)",
+    "top_shape": f"side-view TOP line from the tip to the chassis, one of {GUIDE_SHAPES}",
+    "top_a": "top line parameter a (see SHAPE PARAMETERS)",
+    "top_b": "top line parameter b",
+    "bot_shape": f"side-view BOTTOM line, one of {GUIDE_SHAPES}",
+    "bot_a": "bottom line parameter a",
+    "bot_b": "bottom line parameter b",
+    "plan_shape": f"plan-view HALF-WIDTH line, one of {GUIDE_SHAPES}",
+    "plan_a": "plan line parameter a",
+    "plan_b": "plan line parameter b",
+    "tip_squareness": "tip cross-section: 2 = ellipse ... 6 = almost a rectangle",
+    "section_morph": "0.3-4: how far forward the chassis section shape reaches (higher = boxier further forward)",
+}
+NOSE_KEEP = ("profile", "profile_name")
+
+NOSE_GUIDE = """\
+Design rules of thumb (the user's numbers always win):
+- Single-seater (F4 / hill climb) noses are about 550-900 mm long. A longer, slender nose has less
+  frontal blockage ahead of the front wing; a short, full one is lighter and stiffer.
+- tip_z sets the nose height at the tip: a high nose leaves more room for air to flow under it to the
+  front wing and floor; a low nose sits closer to the front wing main plane.
+- The front wing sits under the nose: keep a gap of at least 15-25 mm between them (the app measures
+  the closest gap and reports it as a problem if they touch).
+- The lowest point must stay above the minimum ground clearance (min_clearance, usually 40 mm).
+- Smooth lines: fullness 0.3-0.6 gives a typical nose; 0.8-1 a bulbous one; 0-0.2 nearly conical.
+  Tip roundness 0.2-0.5 is a normal rounded tip, 0 a sharp point.
+- If the top and bottom lines would cross, the app reports it: move tip_z towards the middle of the
+  chassis profile or make the lines less blunt."""
+
+
+def nose_system_prompt() -> str:
+    fields_doc = "\n".join(f"  {f.name} = {json.dumps(f.default)}: {NOSE_DOCS[f.name]}"
+                           for f in fields(NoseCone) if f.name not in NOSE_KEEP)
+    example = {"notes": "720 mm nose, tip 190 mm above the ground, full smooth top line, slim plan view, "
+                        "slightly squarer tip section.",
+               "nose": {"length": 720, "tip_z": 190, "top_shape": "Smooth", "top_a": 0.3, "top_b": 0.5,
+                        "bot_shape": "Smooth", "bot_a": 0.15, "bot_b": 0.1, "plan_shape": "Smooth",
+                        "plan_a": 0.5, "plan_b": 0.45, "tip_squareness": 2.6},
+               "nose_name": "Nose_v2"}
+    return f"""You are the design assistant built into Front Wing Designer, a tool that models racing-car
+wings and nose cones and exports them to SolidWorks / STEP / Star-CCM+. You are designing the NOSE CONE of a
+single-seater: the body from the nose tip back to the chassis front face (front bulkhead).
+
+The chassis front profile (the outline of that face, seen from the front) is FIXED: the user imported it
+from DXF / SVG (or the app's default is used). Its size and height are given below. You choose the numbers
+that shape the nose; the app builds the surface: every cross-section is the chassis profile morphed into a
+rounded tip section and scaled into the box set by three guide lines (side top line, side bottom line,
+plan half-width line). The car placement is kept by the app.
+
+ANSWER FORMAT
+Reply with ONE JSON object (no prose around it, no comments inside):
+  {{"notes": "...", "nose": {{...}}, "nose_name": "..."}}
+- notes: max ~6 short lines for the user: what you designed, the key numbers, your assumptions.
+- nose: the parameters below; any you leave out keep their current value.
+- nose_name: optional new name for the exported files.
+
+COORDINATES (mm): X streamwise, positive rearward, X = 0 at the chassis front face, the tip at
+X = -length. Z up, ground at Z = 0. The nose is symmetric about the car centreline.
+
+NOSE PARAMETERS (name = default: meaning)
+{fields_doc}
+
+SHAPE PARAMETERS (a, b) of each line
+  Smooth: a = tip roundness 0-1 (0 = pointed, 1 = round); b = fullness 0-1 (0 = straight run-in,
+          1 = fills out quickly and meets the chassis tangentially)
+  Power series: a = exponent n 0.1-1.5 (0.5 = parabolic, 1 = straight); b unused
+  Elliptical, Von Karman (Haack), Straight (conical): no parameters
+
+{NOSE_GUIDE}
+
+EDITING
+- The message contains the CURRENT NOSE. Change only what the user asks for and keep the rest.
+- If the app reports problems with your design, fix them and send the complete corrected answer.
+
+EXAMPLE ANSWER
+{json.dumps(example, separators=(",", ":"))}
+"""
+
+
+def nose_context(nm: NoseModel, project=None, new=False) -> str:
+    d = _round({k: v for k, v in asdict(nm.nose).items() if k not in NOSE_KEEP})
+    B = nm.bulk_outline()
+    W, H = nm.bulk_dims()
+    src = nm.nose.profile_name or "the app's default profile"
+    lines = [f"Chassis front profile ({src}): {W:.0f} mm wide x {H:.0f} mm tall, bottom Z = {B[:, 1].min():.0f}, "
+             f"top Z = {B[:, 1].max():.0f} mm. Minimum ground clearance {nm.settings.min_clearance:.0f} mm."]
+    try:
+        lines += nm.report()
+    except Exception:
+        pass
+    if project is not None:
+        try:
+            lines += project.package_notes()
+        except Exception:
+            pass
+    head = ("NEW NOSE: design it from scratch for this chassis; the current values are only a starting point:\n"
+            if new else "CURRENT NOSE (edit this unless the user asks for a new design):\n")
+    return head + json.dumps(d, separators=(",", ":")) + "\nThe app measures on it:\n" + "\n".join(lines)
+
+
+def _match_shape(v):
+    t = str(v or "").strip().lower()
+    for sh in GUIDE_SHAPES:
+        if t == sh.lower():
+            return sh
+    for key, sh in (("haack", "Von Karman (Haack)"), ("karman", "Von Karman (Haack)"), ("ellip", "Elliptical"),
+                    ("power", "Power series"), ("con", "Straight (conical)"), ("straight", "Straight (conical)"),
+                    ("smooth", "Smooth")):
+        if key in t:
+            return sh
+    return None
+
+
+NOSE_LIMITS = {"top_a": (0.0, 1.0), "top_b": (0.0, 1.0), "bot_a": (0.0, 1.0), "bot_b": (0.0, 1.0),
+               "plan_a": (0.0, 1.0), "plan_b": (0.0, 1.0), "tip_squareness": (2.0, 6.0),
+               "section_morph": (0.3, 4.0), "straight_len": (0.0, 5000.0), "length": (50.0, 5000.0)}
+
+
+def build_nose(resp: dict, current: NoseModel | None):
+    """AI answer -> (NoseModel, build log). The chassis profile and the car placement are kept."""
+    if not isinstance(resp, dict):
+        raise ValueError("the answer must be a JSON object with notes and nose")
+    nose = resp.get("nose")
+    if isinstance(nose, str):
+        try:
+            nose = json.loads(nose)
+        except Exception:
+            pass
+    if not isinstance(nose, dict):
+        raise ValueError("'nose' is missing or not an object")
+    nm = copy.deepcopy(current) if current is not None else NoseModel()
+    log = []
+    known = {f.name for f in fields(NoseCone)}
+    for k, v in nose.items():
+        if k in NOSE_KEEP:
+            log.append("kept the imported chassis profile")
+            continue
+        if k not in known:
+            log.append(f"ignored unknown nose field '{k}'")
+            continue
+        if k.endswith("_shape"):
+            sh = _match_shape(v)
+            if sh is None:
+                raise ValueError(f"{k} must be one of {GUIDE_SHAPES}")
+            setattr(nm.nose, k, sh)
+            continue
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{k} must be a number") from None
+        if not math.isfinite(x):
+            raise ValueError(f"{k} is not a number")
+        lo, hi = NOSE_LIMITS.get(k, (-1e9, 1e9))
+        if k.endswith("_a") and getattr(nm.nose, k[:-2] + "_shape", "") == "Power series":
+            lo, hi = 0.1, 1.5
+        if not lo <= x <= hi:
+            log.append(f"{k} {x:g} limited to {min(max(x, lo), hi):g}")
+            x = min(max(x, lo), hi)
+        setattr(nm.nose, k, x)
+    for k in ("top", "bot", "plan"):          # a power-series exponent set before its shape changed
+        if getattr(nm.nose, k + "_shape") == "Power series":
+            a = getattr(nm.nose, k + "_a")
+            setattr(nm.nose, k + "_a", min(max(a, 0.1), 1.5))
+    nm.nose.straight_len = min(nm.nose.straight_len, 0.8 * nm.nose.length)
+    name = str(resp.get("nose_name") or "").strip()
+    if name:
+        nm.settings.nose_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:40]
+    return nm, log
+
+
+def check_nose(nm: NoseModel, project=None):
+    """-> (errors, warnings, summary lines) for a nose cone."""
+    errors, warnings = [], []
+    for p in nm.validity():
+        errors.append(p)
+    n = nm.nose
+    B = nm.bulk_outline()
+    zb, zt = float(B[:, 1].min()), float(B[:, 1].max())
+    summ = [f"nose {n.length:.0f} mm long, tip Z {n.tip_z:.0f} mm (chassis profile Z {zb:.0f}-{zt:.0f} mm)",
+            "lines: " + ", ".join(f"{lab} {getattr(n, k + '_shape')}" for k, lab in
+                                  (("top", "top"), ("bot", "bottom"), ("plan", "plan")))]
+    if not errors:
+        xs, zmax, zmin, ymax = nm.silhouettes(120)
+        lo = float(zmin.min())
+        if lo < 0:
+            errors.append(f"the nose goes below the ground (lowest point Z = {lo:.1f} mm)")
+        elif lo < nm.settings.min_clearance:
+            warnings.append(f"lowest point Z = {lo:.1f} mm is below the {nm.settings.min_clearance:.0f} mm "
+                            "minimum clearance")
+        summ.append(f"lowest Z {lo:.0f} mm, highest Z {float(zmax.max()):.0f} mm, widest {2 * float(ymax.max()):.0f} mm, "
+                    f"volume {nm.volume() / 1e6:.1f} L")
+        if project is not None:
+            try:
+                p2 = copy.copy(project)
+                p2.nose = nm
+                for note in p2.package_notes():
+                    if "touch" in note:
+                        errors.append(note.replace("**", "").strip() + " - raise the nose / change its shape so "
+                                      "it clears the front wing")
+                    else:
+                        summ.append(note)
+            except Exception:
+                pass
+    return errors, warnings, summ
+
+
+def project_with(project, part, model):
+    """A copy of the project with `model` as its `part` (front / rear / nose) and that part active."""
+    from project import AeroProject
+    p = AeroProject()
+    if project is not None:
+        p.from_dict(copy.deepcopy(project.to_dict()))
+    if part == "nose":
+        p.nose.from_dict(model.to_dict())
+    else:
+        tgt = p.part(part)
+        tgt.from_dict(model.to_dict())
+        tgt.settings.part = part
+    p.active = part
+    return p
 
 
 # =============================================================================  session
@@ -956,21 +1279,28 @@ class Session:
         self.last = None
 
     def generate(self, provider: str, model: str, key: str, base: str | None, prompt: str, images,
-                 current: WingModel | None, edit_current: bool, progress=lambda s: None,
-                 cancelled=lambda: False):
+                 current, edit_current: bool, progress=lambda s: None,
+                 cancelled=lambda: False, part: str = "front", project=None):
+        """current: the WingModel (front / rear) or NoseModel (nose) being designed; project: the whole
+        AeroProject (context for the nose, and the history file is saved as a full project)."""
         p = PROVIDERS[provider]
-        cfg = {"model": model.strip(), "key": key.strip(), "base": (base or p["base"]).strip()}
+        nose = part == "nose"
+        cfg = {"model": model.strip(), "key": key.strip(), "base": (base or p["base"]).strip(),
+               "tool": "nose" if nose else "wing"}
         if not cfg["model"]:
             raise AIError("Choose a model first")
         if not cfg["key"] and p["id"] != "compat":
             raise AIError("Enter your API key first")
         call = CALLS[p["id"]]
-        system = system_prompt()
+        system = nose_system_prompt() if nose else system_prompt(part)
         text = []
         if self.history:
             text.append("EARLIER IN THIS SESSION:\n" + "\n".join(
-                f"- user: {q}\n  you: {n}" for q, n in self.history[-6:]))
-        if current is not None and edit_current:
+                f"- [{PART_NAMES.get(pt, pt)}] user: {q}\n  you: {n}" for pt, q, n in self.history[-6:]))
+        if nose:
+            text.append(nose_context(current if current is not None else NoseModel(), project,
+                                     new=not edit_current))
+        elif current is not None and edit_current:
             text.append(design_context(current))
         else:
             text.append("NEW DESIGN: start from scratch (the user's car placement settings are kept by the app).")
@@ -992,7 +1322,7 @@ class Session:
                 tokens[i] += int(ans["tokens"][i] or 0)
             if cancelled():
                 raise AIError("Cancelled")
-            progress(f"Answer received ({time.time() - t0:.0f} s) - building the wing...")
+            progress(f"Answer received ({time.time() - t0:.0f} s) - building the {PART_NAMES.get(part, 'wing')}...")
             problem = None
             obj = ans.get("obj")
             if obj is None:
@@ -1000,53 +1330,63 @@ class Session:
                     obj = parse_json_text(ans["raw"])
                 except Exception as ex:
                     problem = f"Your reply was not valid JSON ({ex}). Reply with only the JSON object."
-            if isinstance(obj, dict) and isinstance(obj.get("project"), str):     # some models nest it as text
-                try:
-                    obj["project"] = json.loads(obj["project"])
-                except Exception:
-                    pass
+            for k in ("project", "nose"):
+                if isinstance(obj, dict) and isinstance(obj.get(k), str):     # some models nest it as text
+                    try:
+                        obj[k] = json.loads(obj[k])
+                    except Exception:
+                        pass
             m = log = None
             errors = warnings = summ = []
             if problem is None:
                 try:
-                    m, log = build_model(obj, current, edit_current)
-                    errors, warnings, summ = check_design(m)
+                    if nose:
+                        m, log = build_nose(obj, current)
+                        errors, warnings, summ = check_nose(m, project)
+                    else:
+                        m, log = build_model(obj, current, edit_current)
+                        errors, warnings, summ = check_design(m)
                     if errors:
                         problem = "The app built your design but found these problems:\n- " + "\n- ".join(errors)
                 except Exception as ex:
                     problem = f"The app could not build your design: {ex}"
             result = {"model": m, "obj": obj, "raw": ans["raw"], "log": log or [], "errors": errors,
                       "warnings": warnings, "summary": summ, "tokens": tuple(tokens), "attempts": attempt + 1,
-                      "problem": problem}
+                      "problem": problem, "part": part}
             if problem is None:
                 break
             if attempt == MAX_REPAIRS:
                 break
             conv.append({"role": "assistant", "raw": ans["raw"] or "{}", "obj": obj if isinstance(obj, dict) else {},
                          "tool_id": ans.get("tool_id")})
-            fix = problem + "\nSend the complete corrected answer (notes, project, ops)."
+            fix = problem + ("\nSend the complete corrected answer (notes, nose)." if nose else
+                             "\nSend the complete corrected answer (notes, project, ops).")
             conv.append({"role": "user", "text": fix, "tool_result_for": ans.get("tool_id")})
         notes = ""
         if isinstance(result.get("obj"), dict):
             notes = str(result["obj"].get("notes") or "").strip()
         result["notes"] = notes
         if result["model"] is not None:
-            self.history.append((prompt.strip(), notes[:600]))
-            result["saved"] = self._save(result)
+            self.history.append((part, prompt.strip(), notes[:600]))
+            result["saved"] = self._save(result, project)
         self.last = result
         return result
 
     @staticmethod
-    def _save(result):
+    def _save(result, project=None):
+        """Every result is saved as a COMPLETE project (.fwd.json that opens in the app) with the AI's part
+        in it, plus the raw answer next to it."""
         m = result["model"]
+        part = result.get("part", "front")
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", m.settings.wing_name or "wing")[:40]
+        nm = m.settings.nose_name if part == "nose" else m.settings.wing_name
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", nm or part)[:40]
         path = os.path.join(history_dir(), f"{stamp}_{safe}.fwd.json")
         k = 2
         while os.path.exists(path):
             path = os.path.join(history_dir(), f"{stamp}_{safe}_{k}.fwd.json")
             k += 1
-        m.save(path)
+        project_with(project, part, m).save(path)
         try:
             with open(path[:-len(".fwd.json")] + ".ai.json", "w", encoding="utf-8") as f:
                 json.dump({"answer": result["obj"], "log": result["log"], "errors": result["errors"],

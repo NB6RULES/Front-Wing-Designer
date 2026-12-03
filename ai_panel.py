@@ -1,5 +1,6 @@
 """
-ai_panel.py - the "AI" tab: describe a wing in words (and photos), get a project back.
+ai_panel.py - the AI designer: describe the part you are on (front wing, rear wing or nose cone) in
+words (and photos) and get it built. Shown in place of the part's controls (AI designer button).
 All network work runs in a worker thread; the Tk side only polls.
 """
 
@@ -15,19 +16,40 @@ import webbrowser
 from tkinter import ttk, filedialog, messagebox
 
 import ai_assistant as ai
+from ui_widgets import Collapsible
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 
-EXAMPLES = [
-    "3-element F4 front wing for hill climb: half span 640 mm, main plane chord 280 mm, neutral centre "
-    "section near the nose, raked endplate with a 30 mm rear kick for outwash and a footplate, ride height 60 mm.",
-    "Make Flap1 and Flap2 curl up 60 deg into the endplate starting at y = 520 mm.",
-    "Open the slot gaps to 12 mm everywhere and take 5 deg off Flap2 at the endplate.",
-    "Copy the wing in the attached photo: count the elements, match their relative chords, angles, curl and "
-    "endplate shape. Main plane chord 280 mm.",
-    "Add a neutral centre section: flaps 40 mm chord at the centreline, full size from y = 230 mm outwards.",
-    "Turn this into a 2-element wing with a 300 mm main plane and a 140 mm flap, endplate 10 mm thick.",
-]
+EXAMPLES = {
+    "front": [
+        "3-element F4 front wing for hill climb: half span 640 mm, main plane chord 280 mm, neutral centre "
+        "section near the nose, raked endplate with a 30 mm rear kick for outwash and a footplate, ride height 60 mm.",
+        "Make Flap1 and Flap2 curl up 60 deg into the endplate starting at y = 520 mm.",
+        "Open the slot gaps to 12 mm everywhere and take 5 deg off Flap2 at the endplate.",
+        "Copy the wing in the attached photo: count the elements, match their relative chords, angles, curl and "
+        "endplate shape. Main plane chord 280 mm.",
+        "Add a neutral centre section: flaps 40 mm chord at the centreline, full size from y = 230 mm outwards.",
+        "Turn this into a 2-element wing with a 300 mm main plane and a 140 mm flap, endplate 10 mm thick.",
+    ],
+    "rear": [
+        "High-downforce 3-element rear wing for hill climb, 950 mm wide, main plane 270 mm chord, "
+        "rectangular endplates, highest point under 900 mm.",
+        "Low-drag 2-element rear wing: 300 mm main at 4 deg, 130 mm flap at 22 deg, 12 mm slot gap.",
+        "Add 5 deg to the flap and open its slot gap to 14 mm.",
+        "Copy the rear wing in the attached photo: number of elements, relative chords, angles and endplate "
+        "shape. Main plane chord 300 mm.",
+        "Make the endplates 40 mm taller and 12 mm thick.",
+    ],
+    "nose": [
+        "Long slender F4 nose, 820 mm, tip 200 mm above the ground, elliptical plan view.",
+        "Short, full nose: 600 mm long, bulbous top line, tip 220 mm high so more air reaches the front wing.",
+        "Raise the tip by 30 mm and make the tip section squarer.",
+        "Copy the nose in the attached photo: length to height ratio, how pointed the tip is, top / bottom "
+        "line shape and plan shape.",
+        "Make the nose a Von Karman (Haack) shape in the side view, keep the plan view.",
+    ],
+}
+PART_TITLES = {"front": "Front wing", "rear": "Rear wing", "nose": "Nose cone"}
 
 
 class AIPanel(ttk.Frame):
@@ -43,17 +65,26 @@ class AIPanel(ttk.Frame):
         self._t0 = 0.0
         self._build()
         self._on_provider(init=True)
-        self._log("Describe the wing you want (or a change to the current one) and press Generate.\n"
+        self._log("Describe the part you want - the front wing, rear wing or nose cone you are on - or a change "
+                  "to it, and press Generate.\n"
                   "Your prompt, any photos and the current design are sent to the AI provider you choose, "
                   "using your own API key.", "dim")
 
     # ------------------------------------------------------------------ layout
     def _build(self):
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
 
-        con = ttk.LabelFrame(self, text="AI connection")
-        con.grid(row=0, column=0, sticky="we", padx=6, pady=(6, 3))
+        hd = ttk.Frame(self)
+        hd.grid(row=0, column=0, sticky="we", padx=6, pady=(6, 0))
+        hd.columnconfigure(0, weight=1)
+        self.v_target = tk.StringVar(value="")
+        ttk.Label(hd, textvariable=self.v_target, style="Head.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(hd, text="Back to controls", command=lambda: self.app.toggle_ai(False)).grid(row=0, column=1,
+                                                                                              sticky="e")
+        self.sec_con = Collapsible(self, "AI connection (provider, model, API key)", open=True)
+        self.sec_con.grid(row=1, column=0, sticky="we", padx=6, pady=(4, 3))
+        con = self.sec_con.body
         con.columnconfigure(1, weight=1)
         self.v_prov = tk.StringVar(value=self.cfg["provider"])
         ttk.Label(con, text="Provider").grid(row=0, column=0, sticky="w", padx=(6, 4), pady=2)
@@ -92,7 +123,7 @@ class AIPanel(ttk.Frame):
 
         # conversation
         lf = ttk.LabelFrame(self, text="Conversation")
-        lf.grid(row=1, column=0, sticky="nsew", padx=6, pady=3)
+        lf.grid(row=2, column=0, sticky="nsew", padx=6, pady=3)
         lf.columnconfigure(0, weight=1)
         lf.rowconfigure(0, weight=1)
         self.log = tk.Text(lf, wrap="word", height=12, width=40, font=("Segoe UI", 9), relief="flat",
@@ -109,17 +140,14 @@ class AIPanel(ttk.Frame):
 
         # request
         rq = ttk.LabelFrame(self, text="Your request  (Ctrl+Enter to send)")
-        rq.grid(row=2, column=0, sticky="we", padx=6, pady=3)
+        rq.grid(row=3, column=0, sticky="we", padx=6, pady=3)
         rq.columnconfigure(0, weight=1)
         self.prompt = tk.Text(rq, height=5, width=40, wrap="word", font=("Segoe UI", 9), undo=True)
         self.prompt.grid(row=0, column=0, columnspan=3, sticky="we", padx=6, pady=(4, 2))
         self.prompt.bind("<Control-Return>", lambda e: (self.generate(), "break")[1])
         mb = ttk.Menubutton(rq, text="Examples")
-        menu = tk.Menu(mb, tearoff=0)
-        for ex in EXAMPLES:
-            menu.add_command(label=(ex[:70] + "...") if len(ex) > 70 else ex,
-                             command=lambda t=ex: self._set_prompt(t))
-        mb["menu"] = menu
+        self.m_examples = tk.Menu(mb, tearoff=0)
+        mb["menu"] = self.m_examples
         mb.grid(row=1, column=0, sticky="w", padx=6, pady=(0, 4))
         self.v_edit = tk.BooleanVar(value=bool(self.cfg.get("edit_current", True)))
         ttk.Checkbutton(rq, text="Edit current design (off = new)",
@@ -134,7 +162,7 @@ class AIPanel(ttk.Frame):
         ttk.Button(im, text="Clear", width=6, command=self.clear_images).grid(row=0, column=2)
 
         bf = ttk.Frame(self)
-        bf.grid(row=3, column=0, sticky="we", padx=6, pady=(3, 2))
+        bf.grid(row=4, column=0, sticky="we", padx=6, pady=(3, 2))
         bf.columnconfigure(2, weight=1)
         self.b_gen = ttk.Button(bf, text="Generate", style="Accent.TButton", command=self.generate)
         self.b_gen.grid(row=0, column=0, sticky="w")
@@ -145,13 +173,29 @@ class AIPanel(ttk.Frame):
             row=0, column=2, sticky="w", padx=6)
 
         af = ttk.Frame(self)
-        af.grid(row=4, column=0, sticky="we", padx=6, pady=(0, 6))
+        af.grid(row=5, column=0, sticky="we", padx=6, pady=(0, 6))
         self.b_undo = ttk.Button(af, text="Undo AI change", command=self.undo, state="disabled")
         self.b_undo.pack(side="left")
         self.b_save = ttk.Button(af, text="Save JSON as...", command=self.save_json, state="disabled")
         self.b_save.pack(side="left", padx=4)
         ttk.Button(af, text="History folder", command=self.open_history).pack(side="left")
         ttk.Button(af, text="New chat", command=self.new_chat).pack(side="right")
+
+    # ------------------------------------------------------------------ part
+    def part(self):
+        p = getattr(self.app, "part", "front")
+        return p if p in PART_TITLES else "front"
+
+    def on_part(self):
+        """Called by the app whenever the panel is shown or the part changes."""
+        p = self.part()
+        self.v_target.set(f"AI designer - {PART_TITLES[p]}")
+        self.m_examples.delete(0, "end")
+        for ex in EXAMPLES[p]:
+            self.m_examples.add_command(label=(ex[:70] + "...") if len(ex) > 70 else ex,
+                                        command=lambda t=ex: self._set_prompt(t))
+        if self.v_key.get().strip() and self.v_model.get().strip() and self.sec_con.is_open():
+            self.sec_con.open(False)              # connection already set up: give the chat the room
 
     # ------------------------------------------------------------------ helpers
     def _log(self, text, tag="ai"):
@@ -281,7 +325,9 @@ class AIPanel(ttk.Frame):
             return
         self._persist()
         edit = bool(self.v_edit.get())
-        current = copy.deepcopy(self.app.model)
+        part = self.part()
+        project = copy.deepcopy(self.app.project)
+        current = project.part(part)
         images = [(m, b) for _, m, b in self.images]
         self._job += 1
         job = self._job
@@ -292,7 +338,8 @@ class AIPanel(ttk.Frame):
         self.b_cancel.configure(state="normal")
         self._log("")
         self._log("You: " + prompt + (f"   [{len(images)} photo(s)]" if images else ""), "you")
-        self._log(f"({model}, {'changing the current design' if edit else 'new design'})", "dim")
+        self._log(f"({PART_TITLES[part]}, {model}, {'changing the current design' if edit else 'new design'})",
+                  "dim")
         self._tick(job)
 
         def progress(msg):
@@ -300,7 +347,8 @@ class AIPanel(ttk.Frame):
 
         def work():
             return self.session.generate(prov, model, key, base, prompt, images, current, edit,
-                                         progress=progress, cancelled=lambda: job != self._job)
+                                         progress=progress, cancelled=lambda: job != self._job,
+                                         part=part, project=project)
 
         self.app._run_bg(work, lambda res, err: self._done(job, prompt, res, err), poll_ms=200)
 
@@ -333,18 +381,28 @@ class AIPanel(ttk.Frame):
             return
         if res.get("notes"):
             self._log("AI: " + res["notes"], "ai")
+        part = res.get("part", "front")
         if res["model"] is None:
             self.v_status.set("No usable design")
-            self._log("The answer could not be turned into a wing: " + (res.get("problem") or "unknown problem"), "err")
+            self._log(f"The answer could not be turned into a {PART_TITLES[part].lower()}: "
+                      + (res.get("problem") or "unknown problem"), "err")
             return
         app = self.app
         app.push_undo()
-        app.model.from_dict(res["model"].to_dict())
-        app.cur_station = app.model.mid()
-        app.sel_elem = 0
-        if not self.v_edit.get():
-            app._project_path = None
-            app.title(f"{app.title().split(' - ')[0]} - {app.model.settings.wing_name} (AI, unsaved)")
+        if part == "nose":
+            app.project.nose.from_dict(res["model"].to_dict())
+            name = app.project.nose.settings.nose_name
+        else:
+            tgt = app.project.part(part)
+            tgt.from_dict(res["model"].to_dict())
+            tgt.settings.part = part
+            name = tgt.settings.wing_name
+        if app.part != part:
+            app.set_part(part)                    # the user switched parts while the AI was working
+        if part in ("front", "rear"):
+            app.model = app.project.part(part)
+            app.cur_station = app.model.mid()
+            app.sel_elem = 0
         app._dirty3d = True
         app.refresh_all(fit=True)
         self.b_undo.configure(state="normal")
@@ -360,7 +418,7 @@ class AIPanel(ttk.Frame):
         tok = f", {tin:,} in / {tout:,} out tokens" if (tin or tout) else ""
         self._log(f"Loaded in {dt:.0f} s{extra}{tok}. Saved: {res.get('saved', '')}", "dim")
         self.v_status.set("Design loaded - see the views")
-        app.set_status(f"AI design loaded ({app.model.settings.wing_name}) - Ctrl+Z undoes it")
+        app.set_status(f"AI {PART_TITLES[part].lower()} loaded ({name}) - Ctrl+Z undoes it")
         self.prompt.delete("1.0", "end")
 
     def undo(self):
@@ -373,12 +431,14 @@ class AIPanel(ttk.Frame):
         if not last or last.get("model") is None:
             return
         m = last["model"]
+        part = last.get("part", "front")
+        nm = m.settings.nose_name if part == "nose" else m.settings.wing_name
         path = filedialog.asksaveasfilename(
-            title="Save AI design", defaultextension=".fwd.json", initialfile=f"{m.settings.wing_name}.fwd.json",
-            filetypes=[("Front wing project", "*.fwd.json"), ("JSON", "*.json")])
+            title="Save AI design (whole project)", defaultextension=".fwd.json", initialfile=f"{nm}.fwd.json",
+            filetypes=[("Front Wing Designer project", "*.fwd.json"), ("JSON", "*.json")])
         if path:
-            m.save(path)
-            self._log(f"Saved {path}", "ok")
+            ai.project_with(self.app.project, part, m).save(path)
+            self._log(f"Saved {path} (the whole project, with this {PART_TITLES[part].lower()})", "ok")
 
     def open_history(self):
         d = ai.history_dir()
