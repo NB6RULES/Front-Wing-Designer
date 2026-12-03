@@ -865,8 +865,20 @@ def limit_points(P, n=MAX_POINTS):
     return P[sorted(idx)]
 
 
-def import_profile(path, units="Auto", half="Auto"):
-    """Read a DXF / SVG front view -> (closed outline in mm (N x 2: lateral, vertical), info text)."""
+def _turn(P, deg):
+    a = np.radians(deg)
+    ca, sa = np.cos(a), np.sin(a)
+    if abs(deg % 90.0) < 1e-9:
+        ca, sa = round(ca), round(sa)
+    return np.asarray(P, float) @ np.array([[ca, -sa], [sa, ca]]).T
+
+
+def import_profile(path, units="Auto", half="Auto", rotate=0.0):
+    """Read a DXF / SVG front view -> (closed outline in mm (N x 2: lateral, vertical), info text).
+
+    rotate: deg anticlockwise the drawing must be turned to stand upright. Half-profile
+    mirroring is done in the turned (upright) frame; the outline is returned UNTURNED so the
+    nose cone can store the rotation as a separate, editable setting."""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".dxf":
         polys, scale = read_dxf(path)
@@ -897,8 +909,14 @@ def import_profile(path, units="Auto", half="Auto"):
     else:
         scale = _UNIT_MM[units]
         unit_note = f"units: {units}"
+    rotate = float(rotate or 0.0)
+    if rotate % 360.0:
+        polys = [(_turn(Q, rotate) if len(Q) else Q, c) for Q, c in polys]
     P, note = pick_outline(polys, half)
     P = limit_points(P * scale)
+    if rotate % 360.0:
+        P = _turn(P, -rotate)
+        note = (note + "; " if note else "") + f"turned {rotate:g} deg"
     W, H = float(np.ptp(P[:, 0])), float(np.ptp(P[:, 1]))
     info = f"{os.path.basename(path)}: {W:.1f} x {H:.1f} mm ({unit_note}" + (f"; {note}" if note else "") + ")"
     return P, info

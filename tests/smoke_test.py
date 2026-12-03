@@ -126,7 +126,33 @@ with tempfile.TemporaryDirectory() as d:
                          '<path d="M 10 290 L 310 290 L 310 120 C 310 40 250 10 160 10 C 70 10 10 40 10 120 Z"/></svg>')
     P2, info2 = pi.import_profile(svg)
     assert abs(np.ptp(P2[:, 0]) - 300) < 0.5, info2
-    nm.set_profile(P, "chassis.dxf")
+    # a drawing made sideways (320 wide x 280 tall chassis drawn as 280 x 320): turn it upright
+    side = os.path.join(d, "sideways.dxf")
+    open(side, "w").write(txt.replace("chassis", "sideways"))
+    Ps, _ = pi.import_profile(side)
+    Pt = np.column_stack([-Ps[:, 1], Ps[:, 0]])          # simulate a file drawn turned 90 deg
+    sv = os.path.join(d, "turned.svg")
+    open(sv, "w").write('<svg xmlns="http://www.w3.org/2000/svg" width="400mm" height="400mm" viewBox="-200 -200 400 400">'
+                        '<path d="M ' + " L ".join(f"{x:.3f} {-y:.3f}" for x, y in Pt) + ' Z"/></svg>')
+    Pr, infor = pi.import_profile(sv, "mm", "No (file has the full profile)", rotate=-90)
+    import nose_core as nc
+    U = nc.rotate_outline(Pr, -90)
+    assert abs(np.ptp(U[:, 0]) - 320) < 1 and abs(np.ptp(U[:, 1]) - 280) < 1, (np.ptp(U, axis=0), infor)
+    nm.set_profile(Pr, "turned.svg", rotate=-90)
+    W, H = nm.bulk_dims()
+    assert abs(W - 320) < 1 and abs(H - 280) < 1, (W, H)
+    nm.rotate_profile(add=90)
+    W, H = nm.bulk_dims()
+    assert abs(W - 280) < 1 and abs(H - 320) < 1 and nm.nose.profile_rotate == 0, (W, H)
+    nm.rotate_profile(deg=-90)
+    v1 = nm.volume()
+    nm.rotate_profile(add=360)
+    assert nm.nose.profile_rotate == -90 and abs(nm.volume() - v1) < 1e-6
+    nm.rotate_profile(deg=30)                               # any angle works
+    nm.rotate_profile(deg=0)
+    print("profile rotation OK")
+
+    nm.set_profile(P, "chassis.dxf", rotate=0)
     nm.nose.length, nm.nose.straight_len = 650.0, 40.0
     root, files = nm.export(d)
     assert any(f.endswith(".step") for f in files) and any("Nose_P0" in f for f in files), files
@@ -135,7 +161,7 @@ with tempfile.TemporaryDirectory() as d:
 # ------------------------------------------------------------------ one project file for all parts
 import project as pj
 proj = pj.AeroProject()
-proj.nose.set_profile(P, "chassis.dxf")
+proj.nose.set_profile(P, "chassis.dxf", rotate=180)
 proj.rear.settings.wing_gap_rear = 555.0
 with tempfile.TemporaryDirectory() as d:
     p = os.path.join(d, "pkg.fwd.json")
@@ -143,6 +169,7 @@ with tempfile.TemporaryDirectory() as d:
     q = pj.AeroProject()
     q.load(p)
     assert q.rear.settings.wing_gap_rear == 555.0 and q.nose.nose.profile_name == "chassis.dxf"
+    assert q.nose.nose.profile_rotate == 180
     legacy = w.WingModel().to_dict()                                 # an old single-wing project file
     q2 = pj.AeroProject()
     q2.from_dict(legacy)

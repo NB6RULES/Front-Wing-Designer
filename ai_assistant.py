@@ -1061,7 +1061,7 @@ NOSE_DOCS = {
     "tip_squareness": "tip cross-section: 2 = ellipse ... 6 = almost a rectangle",
     "section_morph": "0.3-4: how far forward the chassis section shape reaches (higher = boxier further forward)",
 }
-NOSE_KEEP = ("profile", "profile_name")
+NOSE_KEEP = ("profile", "profile_name", "profile_rotate")   # the user's drawing - never changed by the AI
 
 NOSE_GUIDE = """\
 Design rules of thumb (the user's numbers always win):

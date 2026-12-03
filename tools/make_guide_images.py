@@ -507,13 +507,14 @@ def nose():
     items = [(1, box(find(tab, "Import DXF / SVG..."))),
              (2, box(find(tab, "Default"))),
              (3, rows("File units", "Half profile", root=tab)),
-             (4, rows("Overall length", root=tab)),
-             (5, rows("Parallel run at the chassis", root=tab)),
-             (6, rows("Chassis profile bottom", "Tip height", root=tab)),
-             (7, union(box(find(tab, "Apply")), box(find(tab, "Tip onto the car front point")))),
-             (8, box(find(tab, "▾  Shape", start=True))),
-             (9, (tipx - 16, tipy - 16, tipx + 16, tipy + 16), "r"),
-             (10, (chx - 16, chy - 16, chx + 16, chy + 16), "r")]
+             (4, union(rows("Rotate drawing", root=tab), box(find(tab, "\u21c5 Upside down")))),
+             (5, rows("Overall length", root=tab)),
+             (6, rows("Parallel run at the chassis", root=tab)),
+             (7, rows("Chassis profile bottom", "Tip height", root=tab)),
+             (8, union(box(find(tab, "Apply")), box(find(tab, "Tip onto the car front point")))),
+             (9, box(find(tab, "▾  Shape", start=True))),
+             (10, (tipx - 16, tipy - 16, tipx + 16, tipy + 16), "r"),
+             (11, (chx - 16, chy - 16, chx + 16, chy + 16), "r")]
     save("nose.png", items)
 
 
