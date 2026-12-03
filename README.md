@@ -17,6 +17,9 @@ A desktop tool for designing a motorsport **aero package**: a multi-element **fr
 **nose cone**, all in one project. You can check them in 2D and 3D, run a quick **OpenFOAM CFD** on them, and export
 finished **STEP solids** plus point clouds for SolidWorks (**Insert > Curve > Curve Through XYZ Points**).
 
+> **New here? Read the [User guide](docs/USER_GUIDE.md)** – step by step, with pictures of every tab and button
+> (also inside the app: **F1** or **? User guide**).
+
 > Windows: click the green button and run the `.exe`; nothing needs installing. SmartScreen may warn because the EXE is
 > unsigned (*More info > Run anyway*). A new EXE is built automatically by GitHub Actions on every push to `main`.
 
@@ -46,10 +49,10 @@ the other parts follow.
 - **Aerofoil types:** NACA 4-digit, NACA 5-digit (standard and reflex), Joukowski, Kármán–Trefftz (with trailing-edge angle) and imported `.dat` files (Selig or Lednicer, e.g. from airfoiltools.com). Every type can be inverted for downforce and given a trailing-edge thickness.
 - **Profile planes:** the midplane profile, the profile next to the endplate, any number of planes in between, and offsetting or copying the midplane
 - **Side profile editor:** pick any plane, then drag elements, scroll to change angle, Ctrl+scroll to change chord, and pivot about the LE, 25% chord or TE. It shows live slot gap and overlap, clash detection and a ground-clearance check.
-- **Snap to fit:** with **Snap** on (Side view toolbar, on by default) every flap keeps its slot:
+- **Snap to fit and the gap between elements:** type the gap once in the yellow bar above the Side view (**Gap between elements**, Ctrl+G) and every flap on every plane snaps to it. With **Snap to fit** on (default) every flap keeps its slot:
   - **gap** = closest distance to the element in front, **overlap** = that element's TE X minus this flap's LE X.
-  - Select a flap, type a gap and/or overlap in the toolbar and press Enter: the flap snaps there (on every plane if *Apply to ALL planes* is ticked in the Section tab).
-  - Drag a flap and it slides along its slot. Move, turn or re-chord anything in front of it and the flaps behind follow.
+  - Different gaps per flap: Section tab > *Gap between elements (per flap)*.
+  - Drag a flap and it slides along its slot with the gap locked. Move, turn or re-chord anything in front of it (or change its aerofoil or the planform) and the flaps behind follow.
   - *Snap all planes to these gaps* (Section tab, or the Edit menu) lines every plane up at once.
   - Angles and chords move in clean steps, and the main element catches the ground-clearance line. Ctrl+drag moves freely.
   - The endplate can stay fitted around the profiles (*Keep fitted while editing*), and endplate corner points snap to a 1 mm grid and line up with their neighbours.
@@ -67,6 +70,18 @@ the other parts follow.
 - **Shape:** top line, bottom line and plan width each as Smooth, Elliptical, Von Kármán (Haack), Power series or Straight, with tip roundness / fullness sliders, plus how square the tip cross-section is.
 - **On the car:** *Tip onto the car front point* puts the tip on the same car front point the wings use, and the Checks list shows the gap between the nose and the front wing.
 - **Export:** a STEP solid (`NoseCone`), loft section curves, side and plan guide curves, a section table, the SolidWorks macro and a README.
+
+### Aerofoil CFD (2D)
+![Aerofoil CFD](docs/guide/aero_cfd.png)
+The **Aerofoil CFD (2D)** view runs a panel-method CFD on the element you select – or the whole multi-element
+plane – exactly as drawn: its aerofoil, angle, slot gaps and height above a moving road (ground effect by mirror
+images). Flow field (speed or pressure with streamlines), surface Cp, polars with a stall estimate, downforce / drag
+per metre of span, and CSV / DXF / PNG exports. It updates by itself as you design. Ported from
+[airfoil-cfd-studio](https://github.com/NB6RULES/airfoil-cfd-studio) and extended to several elements and the ground.
+
+### Measure
+**Measure** (Side view, or press **M**) shows the origin; click a point to get its X / Y / Z distance from the origin
+(and in car coordinates), click a second point for the distance between them – also across planes.
 
 ### CFD (OpenFOAM)
 Run a quick steady CFD of any mix of front wing, rear wing, nose cone and your own car body from the **CFD** part. See

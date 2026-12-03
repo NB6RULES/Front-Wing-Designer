@@ -47,7 +47,8 @@ echo Installing numpy, matplotlib, pillow, pyinstaller...
 echo Building FrontWingDesigner.exe ...
 "%VPY%" -m PyInstaller --noconfirm --onefile --windowed --name FrontWingDesigner ^
     --hidden-import mpl_toolkits.mplot3d --hidden-import PIL._tkinter_finder ^
-    --collect-all tkinterdnd2 --icon assets\icon.ico wing_designer.py || goto :fail
+    --collect-all tkinterdnd2 --add-data "docs\USER_GUIDE.md;docs" --add-data "docs\guide;docs\guide" ^
+    --icon assets\icon.ico wing_designer.py || goto :fail
 
 copy /y "dist\FrontWingDesigner.exe" "FrontWingDesigner.exe" >nul
 echo.
